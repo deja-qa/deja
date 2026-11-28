@@ -1,0 +1,49 @@
+name: Release smoke
+
+# Builds the release binary and runs the clean-PATH behavioral smoke test (DEJA-70) on pull
+# requests that touch the release path, so the release gate is proven before any tag exists.
+# It never creates a release or uploads artifacts.
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - ".github/workflows/release-smoke.yml"
+      - "scripts/release-smoke.sh"
+      - "spikes/002-web-deja/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-smoke-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  smoke:
+    name: Release smoke ${{ matrix.artifact_target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            artifact_target: darwin-arm64
+          - os: ubuntu-22.04
+            artifact_target: linux-x64
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --locked --release --bin deja
+      - name: Clean-PATH behavioral smoke (remember, warm run, gate, deja-summary v=1)
+        run: scripts/release-smoke.sh target/release/deja

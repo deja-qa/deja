@@ -77,8 +77,7 @@ PY
         include:
           - os: macos-14
             artifact_target: darwin-arm64
-          # Declared Linux release baseline: Ubuntu 22.04 (glibc >= 2.35).
-          # DEJA-70 will finalize behavioral smoke checks and evaluate static musl builds.
+          # Linux release baseline: Ubuntu 22.04 (glibc >= 2.35), checked by scripts/release-smoke.sh.
           - os: ubuntu-22.04
             artifact_target: linux-x64
     env:
@@ -103,14 +102,8 @@ PY
           out="dist-bin/deja-${VERSION}-${{ matrix.artifact_target }}"
           cp target/release/deja "$out"
           chmod +x "$out"
-          env -i PATH=/usr/bin:/bin HOME="$HOME" "$out" --version
-          env -i PATH=/usr/bin:/bin HOME="$HOME" "$out" --help >/dev/null
-          env -i PATH=/usr/bin:/bin HOME="$HOME" "$out" guide >/dev/null
-      - name: Require full behavioral release smoke gate (DEJA-65 / DEJA-70)
-        run: |
-          echo "Release blocked: full clean-PATH behavioral smoke tests (remember + warm run + gate + deja-summary v=1) are tracked in DEJA-65 and DEJA-70." >&2
-          echo "Regular releases stay fail-closed until DEJA-70 replaces this gate with an end-to-end deterministic CLI fixture check." >&2
-          exit 1
+      - name: Clean-PATH behavioral smoke (remember, warm run, gate, deja-summary v=1)
+        run: scripts/release-smoke.sh "dist-bin/deja-${VERSION}-${{ matrix.artifact_target }}"
       - name: Upload built binary artifact
         uses: actions/upload-artifact@v4
         with:

@@ -25,7 +25,10 @@ esac
 
 name="deja-${DEJA_VERSION}-${platform}"
 binary="$cache/$name"
-sha_of() { shasum -a 256 "$1" | awk '{print $1}'; }
+sha_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'
+  else shasum -a 256 "$1" | awk '{print $1}'; fi
+}
 
 if [ -x "$binary" ] && [ "$(sha_of "$binary")" = "$DEJA_SHA256" ]; then
   echo "$binary"
