@@ -66,9 +66,11 @@ pub const DEFAULT_HOLD_SCROLL_MS: u64 = 150;
 pub const DEFAULT_ACTION_FAIL_FAST_SETTLE_POLLS: usize = 3;
 
 /// Default minimum time a missing action selector keeps polling before settled fail-fast may
-/// end the wait (DEJA-88). Late elements such as an iOS tab bar right after `launchApp` can
-/// enter the accessibility tree after the screen already looks static.
-pub const DEFAULT_ACTION_FAIL_FAST_MIN_WAIT: Duration = Duration::from_secs(3);
+/// end the wait (DEJA-88): `Duration::MAX`, so a target that has never appeared waits the full
+/// step timeout, like Maestro. Late elements such as an iOS tab bar right after `launchApp` can
+/// enter the accessibility tree long after the screen already looks static. Callers that prefer
+/// early failure on a static screen set a finite value (`DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS`).
+pub const DEFAULT_ACTION_FAIL_FAST_MIN_WAIT: Duration = Duration::MAX;
 
 /// Errors emitted internally during interpolation, confinement, or execution limits.
 #[derive(Debug, Error)]
@@ -262,8 +264,9 @@ pub struct FlowExecutionConfig {
     /// Explicit waits (`extendedWaitUntil`, `assertVisible`, `assertNotVisible`) ignore this and
     /// always wait up to their timeout.
     pub action_fail_fast_settle_polls: Option<usize>,
-    /// Minimum time a missing action selector keeps polling before settled fail-fast applies
-    /// (capped by the step timeout). See [`DEFAULT_ACTION_FAIL_FAST_MIN_WAIT`].
+    /// Minimum time a missing action selector keeps polling before settled fail-fast applies.
+    /// The step timeout always ends the wait first when it is shorter. Defaults to the full step
+    /// timeout; see [`DEFAULT_ACTION_FAIL_FAST_MIN_WAIT`].
     pub action_fail_fast_min_wait: Duration,
     pub include_system_ui: bool,
     pub redactor: Redactor,

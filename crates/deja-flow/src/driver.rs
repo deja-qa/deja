@@ -648,7 +648,8 @@ pub struct WaitSelectorRequest {
     pub fail_fast_on_settle_polls: Option<usize>,
     /// Minimum time a missing selector keeps polling before settled fail-fast may end the wait
     /// (DEJA-88). A screen can stay static while a late element (for example an iOS tab bar
-    /// right after launch) has not reached the accessibility tree yet. Capped by `timeout`.
+    /// right after launch) has not reached the accessibility tree yet. `Duration::MAX` (the
+    /// executor default) means a stable miss never ends the wait before `timeout`.
     pub fail_fast_min_wait: Duration,
     pub timeout: Duration,
     pub include_system_ui: bool,

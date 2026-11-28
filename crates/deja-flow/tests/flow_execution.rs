@@ -3161,6 +3161,67 @@ async fn deja88_tap_waits_for_late_element_on_static_screen() {
 }
 
 #[tokio::test]
+async fn deja88_tap_waits_full_step_timeout_for_target_appearing_after_three_seconds() {
+    // DEJA-88 round 2: a target that first appears between 3 s and the 5 s step timeout must still
+    // be tapped by default, even though the screen looked static for several seconds.
+    let ws = TempDir::new("deja88-late-4s");
+    let before = hierarchy_of(vec![node(
+        0,
+        None,
+        "screen.today",
+        "Today",
+        UiRect::new(0.0, 0.0, 390.0, 700.0),
+    )]);
+    let after = hierarchy_of(vec![
+        node(
+            0,
+            None,
+            "screen.today",
+            "Today",
+            UiRect::new(0.0, 0.0, 390.0, 700.0),
+        ),
+        node(
+            1,
+            None,
+            "tab.feed",
+            "Feed",
+            UiRect::new(130.0, 760.0, 130.0, 50.0),
+        ),
+    ]);
+    let driver = MockDriver::full();
+    {
+        let mut st = driver.state.lock().unwrap();
+        // Eight static reads of 300 ms each plus poll gaps: the target first shows up about
+        // 3.6 s into the 5 s step, after the screen looked static for over 3 s.
+        for _ in 0..8 {
+            st.hierarchy_delays.push_back(Duration::from_millis(300));
+        }
+        st.hierarchy_delay = Some(Duration::ZERO);
+    }
+    for _ in 0..8 {
+        driver.push_hierarchy(before.clone());
+    }
+    driver.set_screen(after);
+
+    let mut cfg = FlowExecutionConfig::new(ws.path().to_path_buf());
+    cfg.default_step_timeout = Duration::from_secs(5);
+    let started = Instant::now();
+    let out = FlowExecutor::new(cfg)
+        .execute_yaml(
+            &driver,
+            "appId: dev.deja.checkout\n---\n- tapOn:\n    id: tab.feed\n",
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(out.passed, "{:#?}", out.failed_step);
+    assert!(
+        started.elapsed() >= Duration::from_millis(3_000),
+        "target appeared late; the run should reflect that: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
 async fn round1_retry_tap_if_no_change_and_hold_scroll_capability() {
     let ws = TempDir::new("round1-retry-tap-and-hold");
 
