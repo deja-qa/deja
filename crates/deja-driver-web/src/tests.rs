@@ -29,8 +29,8 @@ use tokio_util::sync::CancellationToken;
 use crate::browser::{
     BrowserLaunchOptions, ManagedBrowser, TempProfileDir, discover_chromium_with_cwd_and_fallbacks,
     discover_chromium_with_fallbacks, discover_working_chromium_with_cwd_and_fallbacks,
-    extract_devtools_ws_url_from_line, parse_chromium_version_output, probe_chromium_version,
-    safe_pgid,
+    extract_devtools_ws_url_from_line, kill_group_args, parse_chromium_version_output,
+    probe_chromium_version, safe_pgid,
 };
 use crate::cdp::{CdpClient, RecordedCrash, now_epoch_ms};
 use crate::dom::{
@@ -1281,6 +1281,35 @@ async fn cdp_target_crash_signals_surface_via_check_app_crash() {
     );
 
     driver.shutdown().await.unwrap();
+}
+
+#[test]
+fn kill_group_args_separate_the_negative_pgid_with_double_dash() {
+    assert_eq!(kill_group_args("KILL", 4242), ["-s", "KILL", "--", "-4242"]);
+    assert_eq!(kill_group_args("0", 7), ["-s", "0", "--", "-7"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn process_group_signals_hit_only_the_target_group() {
+    // DEJA-70: with procps-ng `kill`, `kill -0 -<pgid>` / `kill -KILL -<pgid>` signalled group 0
+    // (this test process's own group). Under that bug the liveness probe reports a dead group as
+    // alive and the KILL takes down the test runner instead of the child.
+    use std::os::unix::process::CommandExt;
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .expect("spawn sleep");
+    let pgid = child.id();
+    assert!(crate::browser::process_group_alive_sync(pgid));
+    crate::browser::signal_process_group_sync(pgid, "KILL");
+    let status = child.wait().expect("wait sleep");
+    assert!(!status.success(), "child group should have been killed");
+    assert!(
+        !crate::browser::process_group_alive_sync(pgid),
+        "a reaped group must not report alive"
+    );
 }
 
 #[cfg(unix)]

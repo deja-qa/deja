@@ -21,7 +21,7 @@ Déjà splits learning a test from running it. You start with a flow from cold e
 
 ## What works today
 
-Déjà is mid-rewrite into a standalone pure-Rust binary with no JVM, Node, Bun, or external Maestro dependency. Right now on `main`, the Cargo workspace, native iOS Simulator runner spike, flow primitives, embedded agent guide, and repository checks compile and run. Full `maestro/v1` YAML execution, SQLite v5 persistence, CLI replay/gating, Android, Web, and Graph Explorer are still in progress.
+Déjà is a standalone pure-Rust binary with no JVM, Node, Bun, or external Maestro dependency. On `main`, the native `maestro/v1` interpreter, SQLite v5 store, CLI (`remember`, `run`, `gate`, `manifest check`, `list`, `inspect`, `doctor`, `mcp`), multi-device batch runs, and the iOS Simulator and Chromium drivers run end to end. Android and the Graph Explorer are still in progress. Release binaries (`darwin-arm64`, `linux-x64`) pass a clean-PATH behavioral smoke test before each release ([docs/RELEASING.md](docs/RELEASING.md)).
 
 | Component | Status on `main` | Reference |
 | --- | --- | --- |
@@ -32,6 +32,17 @@ Déjà is mid-rewrite into a standalone pure-Rust binary with no JVM, Node, Bun,
 | Repository validator | `deja-repo-check` verifies tracked artifacts, local Markdown links, JSON syntax, leaks, clean working tree, and `docs/results-chart.svg` parity | [docs/results-chart.svg](docs/results-chart.svg) |
 
 ## Quick start
+
+To use a release, pin a version and the SHA-256 of your platform's binary from the release's
+`SHA256SUMS`, then let [`docs/examples/install-deja.sh`](docs/examples/install-deja.sh) download and
+verify it:
+
+```sh
+deja="$(DEJA_VERSION=<version> DEJA_SHA256=<sha256> docs/examples/install-deja.sh)"
+"$deja" doctor
+```
+
+To build from source:
 
 You need Rust `1.89` or newer. Running the live iOS Simulator spike also requires macOS, Xcode, and an iOS Simulator runtime (no Bun, Node, or Java required).
 

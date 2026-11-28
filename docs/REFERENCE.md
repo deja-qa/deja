@@ -36,11 +36,11 @@ cargo run -- guide
 cargo run --bin deja-repo-check -- --require-clean --check-chart
 ```
 
-The command table and sections below document the full Déjà CLI contract originally validated on the retired TypeScript/Bun prototype (reproducible at pre-`DEJA-75` commit `fedb4e5` via `bun run deja -- --help`) and currently being ported to native Rust in `DEJA-61`..`DEJA-67`:
+The native Rust CLI implements the commands below (`deja --help` lists them), except rows marked prototype only. Some sections still describe behavior first validated on the retired TypeScript/Bun prototype (pre-`DEJA-75` commit `fedb4e5`); a full rewrite is tracked in `DEJA-34`.
 
 | Command | Behavior |
 | --- | --- |
-| `explore <goal>` | Force Android cold exploration; independently verify and persist only a passing candidate. Web and iOS return `exploration-rejected` with zero model calls. |
+| `explore <goal>` | **Prototype only; not in the native CLI yet (DEJA-71).** Force Android cold exploration; independently verify and persist only a passing candidate. Web and iOS return `exploration-rejected` with zero model calls. |
 | `run <goal> [--rerun-failed]` | Compute exact identity and check memory first. A hit replays YAML; a normal miss explores; eligible Android stale-build memory enters one bounded repair; iOS with `staleBuild: "replay-last-verified"` replays the last verified YAML instead. A failed hit is recorded and is not reusable. |
 | `remember <goal> --flow <candidate.yaml>` | Independently execute reviewed YAML and persist only after a complete pass. A bad product assertion remains a failure. |
 | `migrate [--dry-run]` | With a manifest: move the old store's walks (memory schema 3) into your own files plus manifest entries. See [Consumer-owned flows](#consumer-owned-flows-and-the-walk-manifest). |
@@ -59,73 +59,17 @@ as one shell argument.
 
 ### Engine
 
-Déjà owns the Maestro that runs your flows, so a host depends on Déjà only. Each Déjà release pins
-one Maestro version and the sha256 of its release zip (`MAESTRO_ENGINE_PIN` in
-`packages/maestro/src/engine.ts`): 2.12.0, zip sha256
-`a6044a84542f522f434c5dc3d609e60c7446d423f3ed1b2ae513f5c48663ec5e`. A new pin is a Déjà release with
-iOS evidence; nothing upgrades silently.
+Déjà runs `maestro/v1` flows itself: the `deja` binary is a native Rust interpreter with its own
+drivers (`DejaXCTestRunner` on iOS, Chromium CDP on Web). There is no Maestro, JVM, Bun or Node to
+install, pin or override, and Déjà never reads or writes `~/.maestro`. Install a release binary
+with [`docs/examples/install-deja.sh`](examples/install-deja.sh) (see [Releasing](RELEASING.md)).
 
-```text
-$DEJA_HOME/maestro/<version>/maestro.zip            kept, so the checksum can be re-checked
-$DEJA_HOME/maestro/<version>/maestro/bin/maestro    the executable
-```
-
-`DEJA_HOME` defaults to `~/.local/share/deja`. Déjà never reads or writes `~/.maestro` or any other
-Maestro install, so other tools on the machine keep their own version, even while they run.
-
-#### Runtime home
-
-Maestro keeps its state under the JVM `user.home`: `.maestro/sessions` (a heartbeat file shared by
-every Maestro process, which also prunes it), `.maestro/deps` (unpacked `applesimutils` and
-`simulator-server`), `.maestro/analytics.json`, `.maestro/tests`, `.maestro/promotion-state.json`,
-`.maestro/analyze-notification.json`, `Library/Logs/maestro`, `.android` (adb keys) and, for Cloud,
-`.mobiledev/authtoken`. `XDG_STATE_HOME` moves only part of it (not `sessions` or `deps`), so Déjà
-sets `user.home` instead.
-
-Every Maestro process Déjà starts (`maestro test`, `maestro hierarchy`, `maestro mcp`, the
-`--version` probe, `deja doctor`, and the Maestro MCP proxy environment of the OpenClaw explorer)
-runs with `JAVA_TOOL_OPTIONS=-Duser.home=<runtime home>`, built by `maestroChildEnv` in
-`packages/maestro/src/runtime-home.ts`:
-
-```text
-$DEJA_HOME/runtime/<version>/     the pinned engine (for example runtime/2.12.0)
-$DEJA_HOME/runtime/override/      any override engine (maestro.executable or DEJA_MAESTRO)
-```
-
-- An existing `JAVA_TOOL_OPTIONS` is kept and ours is appended last. A path with spaces is quoted.
-- `HOME` is not changed, so `xcrun`, `simctl`, Xcode and the user's simulators work as before. The
-  device is chosen the same way.
-- An override engine is isolated too: Déjà never writes to `~/.maestro`, whichever Maestro runs. All
-  overrides share `runtime/override`.
-- `<runtime home>/Library/Logs/DiagnosticReports` is a link to the real folder, so Maestro's iOS
-  crash detection still finds reports. Déjà only reads through it.
-- Maestro's analytics and the analysis notice stay off (`MAESTRO_CLI_NO_ANALYTICS=1`,
-  `MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED=true`).
-- The first run in a new runtime home unpacks `deps` and creates the adb key, so it is a few seconds
-  slower (about 7 s measured on an iPhone 17 simulator: 26 s, then 19 s for `maestro hierarchy`).
-  The iOS driver is not cached under home: Maestro bundles it and installs it on the simulator.
-- A Maestro login (`maestro login`) and Cloud token in the real home are not visible to Déjà's
-  Maestro. Déjà runs local flows only.
-- Delete `$DEJA_HOME/runtime/<version>` at any time. It only holds Maestro's own state and logs.
-
-- `deja engine install` downloads the pinned release from Maestro's GitHub releases to a temp
-  folder, checks the sha256 (a mismatch fails closed), rejects archive paths that could leave the
-  folder (zip-slip, links), extracts with the system `unzip`, and renames the folder into place. A
-  failure leaves no partial folder. A folder that already matches the pin is skipped with no
-  download. A folder that does not match is never replaced: install stops and names it.
-- `deja doctor [--json]` reports the engine (version, path, pinned or override), Java (17 or newer),
-  Xcode and the iOS simulator runtimes (read-only; it boots nothing), and whether each matches the
-  tested range. Exit 1 if the engine is missing or out of range, or Java is too old. Xcode and
-  runtime differences only warn.
-- Runs use the pinned engine. `maestro.executable`, then `DEJA_MAESTRO`, override it; the report
-  (`engine.source: "override"`, `engine.overrideVia`) and the text output name the override. A run
-  without an install is exit 2 with the fix.
-- Range: the tested range is `>=2.12.0 <2.13.0`. The pinned engine is not executed (its version is
-  the pin). An override is asked for `--version`; outside the range, or with no readable version, the
-  run is refused (exit 2) unless `maestro.allowUntested` is `true`, which warns and records
-  `engine.inRange: false`. An override that cannot start fails as a launch failure (exit 1).
-- Reports carry `engine: { version, source, overrideVia?, inRange }` (optional, additive). The
-  summary line carries `engine=<x.y.z|unknown>`.
+- `deja doctor [--json]` reports the native engine, Xcode and the iOS Simulator runtimes, the cached
+  `DejaXCTestRunner` build, and (on Web) Chromium. It is read-only and boots nothing.
+- Reports carry `engine` with the native engine version; the summary line carries
+  `engine=<x.y.z|unknown>`.
+- `maestro.executable` and `DEJA_MAESTRO` are rejected with a clear error. `maestro.timeoutMs` and
+  `maestro.allowUntested` are accepted with a deprecation warning; use top-level `timeoutMs`.
 
 ### Configuration
 
@@ -141,7 +85,7 @@ workspaces.
 | `openClawModel`, `openClawBaseUrl`, `explorationTimeoutSeconds` | Android cold-exploration model/provider and bound. |
 | `verificationTimeoutMs`, `maestro.timeoutMs` | Independent verification and Maestro execution limits in milliseconds. |
 | `fixtureCredentials` | Explicit deterministic fixture values only; never real user credentials. Values are redacted from CLI output/reports. |
-| Optional `maestro.executable` | Override of the pinned Maestro (see [Engine](#engine)). Omit it to use the pinned engine. |
+| Optional `maestro.executable` | No longer supported: Déjà runs flows natively (see [Engine](#engine)). Setting it is an error. |
 | Optional `maestro.allowUntested` | `true` runs an override outside the tested Maestro range with a warning instead of refusing. Default `false`. |
 | `openClaw.executable`, `openClaw.mcpProxy` | Executable name and the workspace-local Android MCP proxy. |
 | `repair.sourceRoots`, `repair.permittedFileTypes`, `repair.affectedFiles`, `repair.timeBudgetMs` | Closed Android repair allowlist and one shared deadline. No repair block is permitted for Web. |
@@ -156,7 +100,7 @@ workspaces.
 | Optional `flowsDir` | With `manifest` only. A relative folder inside `workspaceRoot`, outside `.deja/` (default `".maestro/flows/deja"`). Where cold exploration and `deja migrate` write a flow as your own file. |
 
 When a corresponding JSON executable/timeout field is omitted, `DEJA_OPENCLAW` and
-`DEJA_TIMEOUT_MS` supply defaults. `DEJA_MAESTRO` overrides the pinned engine (see [Engine](#engine)). `ANDROID_HOME`/
+`DEJA_TIMEOUT_MS` supply defaults. `DEJA_MAESTRO` is rejected (see [Engine](#engine)). `ANDROID_HOME`/
 `ANDROID_SDK_ROOT` and `JAVA_HOME` come from the environment and are not serialized into reports.
 By default a missing `tapOn`, `longPressOn` or `doubleTapOn` target waits the full step timeout, like Maestro (DEJA-88).
 `DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS` (`0` to `30000`) lets a static screen end that wait early after the given time. `swipe` origins keep failing fast.
