@@ -36,11 +36,11 @@ cargo run -- guide
 cargo run --bin deja-repo-check -- --require-clean --check-chart
 ```
 
-The native Rust CLI implements the commands below (`deja --help` lists them). Some sections still describe behavior first validated on the retired TypeScript/Bun prototype (pre-`DEJA-75` commit `fedb4e5`); a full rewrite is tracked in `DEJA-34`.
+The native Rust CLI implements the commands below (`deja --help` lists them), except rows marked prototype only. Some sections still describe behavior first validated on the retired TypeScript/Bun prototype (pre-`DEJA-75` commit `fedb4e5`); a full rewrite is tracked in `DEJA-34`.
 
 | Command | Behavior |
 | --- | --- |
-| `explore <goal>` | Force Android cold exploration; independently verify and persist only a passing candidate. Web and iOS return `exploration-rejected` with zero model calls. |
+| `explore <goal>` | **Prototype only; not in the native CLI yet (DEJA-71).** Force Android cold exploration; independently verify and persist only a passing candidate. Web and iOS return `exploration-rejected` with zero model calls. |
 | `run <goal> [--rerun-failed]` | Compute exact identity and check memory first. A hit replays YAML; a normal miss explores; eligible Android stale-build memory enters one bounded repair; iOS with `staleBuild: "replay-last-verified"` replays the last verified YAML instead. A failed hit is recorded and is not reusable. |
 | `remember <goal> --flow <candidate.yaml>` | Independently execute reviewed YAML and persist only after a complete pass. A bad product assertion remains a failure. |
 | `migrate [--dry-run]` | With a manifest: move the old store's walks (memory schema 3) into your own files plus manifest entries. See [Consumer-owned flows](#consumer-owned-flows-and-the-walk-manifest). |

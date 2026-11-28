@@ -26,7 +26,12 @@ PYTHON=/usr/bin/python3
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/deja-release-smoke.XXXXXX")"
 SERVER_PID=""
 cleanup() {
-  [[ -z "$SERVER_PID" ]] || kill "$SERVER_PID" 2>/dev/null || true
+  if [[ -n "$SERVER_PID" ]]; then
+    kill "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+  fi
+  # Anything still using this run's scratch dirs (a Chromium left by a timed-out step).
+  /usr/bin/pkill -KILL -f "$WORK/" 2>/dev/null || true
   [[ -n "${DEJA_SMOKE_KEEP:-}" ]] || rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -60,13 +65,20 @@ try:
         print(f"release-smoke: exit {rc}: {' '.join(cmd)}", file=sys.stderr)
     sys.exit(rc)
 except subprocess.TimeoutExpired:
-    os.killpg(proc.pid, signal.SIGKILL)
-    proc.wait()
+    os.killpg(proc.pid, signal.SIGTERM)
+    try:
+        proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+    tmpdir = os.environ.get("SMOKE_TMPDIR", "")
+    if tmpdir:
+        subprocess.run(["/usr/bin/pkill", "-KILL", "-f", tmpdir], check=False)
     print(f"release-smoke: timed out after {limit}s: {' '.join(cmd)}", file=sys.stderr)
     sys.exit(124)
 PY
 }
-deja() { (cd "$WORK/ws" && bounded "${clean_env[@]}" "$BIN" "$@"); }
+deja() { (cd "$WORK/ws" && SMOKE_TMPDIR="$WORK/tmp/" bounded "${clean_env[@]}" "$BIN" "$@"); }
 
 step "binary size and startup time"
 size="$(wc -c <"$BIN" | tr -d ' ')"
@@ -117,7 +129,7 @@ cat >"$WORK/ws/deja.config.json" <<JSON
   "timeoutMs": 120000
 }
 JSON
-(cd "$WORK/ws" && env -i PATH=/usr/bin:/bin DEJA_WEB_HOST=127.0.0.1 DEJA_WEB_PORT="$PORT" DEJA_FIXTURE_ORDER=WC-1001 "$PYTHON" server.py >"$WORK/server.log" 2>&1) &
+(cd "$WORK/ws" && exec env -i PATH=/usr/bin:/bin DEJA_WEB_HOST=127.0.0.1 DEJA_WEB_PORT="$PORT" DEJA_FIXTURE_ORDER=WC-1001 "$PYTHON" server.py >"$WORK/server.log" 2>&1) &
 SERVER_PID=$!
 for _ in $(seq 1 50); do
   "$PYTHON" -c "import urllib.request,sys; urllib.request.urlopen('http://127.0.0.1:${PORT}/', timeout=1)" 2>/dev/null && break
@@ -159,9 +171,8 @@ deja gate --goals deja.walks.json --label release-smoke >"$WORK/gate.out" 2>&1 \
 
 step "gate refuses a changed build"
 printf '\n/* changed build */\n' >>"$WORK/ws/public/app.js"
-if deja gate --goals deja.walks.json --label release-smoke-changed >"$WORK/gate-changed.out" 2>&1; then
-  cat "$WORK/gate-changed.out" >&2
-  fail "gate passed on a build that was never verified"
-fi
+gate_rc=0
+deja gate --goals deja.walks.json --label release-smoke-changed >"$WORK/gate-changed.out" 2>&1 || gate_rc=$?
+[[ "$gate_rc" == 10 ]] || fail "gate on a changed build exited $gate_rc, expected 10 (gate closed)"
 
 echo "release-smoke: PASS"
