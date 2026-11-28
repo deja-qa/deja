@@ -1190,7 +1190,9 @@ pub async fn wait_local<D: PlatformDriver + ?Sized>(
                     if let Some(ref mut ms) = miss_settle {
                         if condition_met || effective_truncated {
                             ms.reset();
-                        } else if ms.observe_hash(hash_u64).is_settled() {
+                        } else if ms.observe_hash(hash_u64).is_settled()
+                            && start.elapsed() >= req.fail_fast_min_wait
+                        {
                             break;
                         }
                     }

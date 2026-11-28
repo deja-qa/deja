@@ -11,17 +11,18 @@ use deja_core::{
 };
 use deja_flow::{
     ActAction, ActOutcome, ActPayload, BatchJunitAttemptSummary, BatchJunitCase,
-    BatchJunitCaseStatus, ClassificationInput, CompiledSelector, DEFAULT_HOLD_SCROLL_MS,
-    DriverCapabilities, DriverCapability, DriverCrashSignal, DriverError, DriverFuture, EnvStack,
-    FailedStepContext, FailureClassifier, FlowExecutionConfig, FlowExecutor, FlowParseError,
-    KeyPress, LaunchOptions, MAX_INTERPOLATED_BYTES, ObservationSource, OpenLinkOptions,
-    PlatformDriver, PointSpec, Selector, SelectorError, StepFailureKind, SwipeParams,
-    SynthesizedAttemptsJunitInput, SynthesizedJunitInput, UiHierarchy, UiNode, UiPoint, UiRect,
-    UiSize, VisibleContext, WaitSelectorOutcome, WaitSelectorRequest, build_visible_context,
-    count_assertions_in_closure, count_assertions_in_flow_yaml, hash_hierarchy_nodes,
-    merge_junit_suites, parse_flow, prepare_junit, redact_junit, redact_junit_with_redactors,
-    reports_failure, synthesized_attempts_junit, synthesized_batch_junit, synthesized_junit,
-    wait_local, write_errored_junit,
+    BatchJunitCaseStatus, ClassificationInput, CompiledSelector, DEFAULT_ACTION_FAIL_FAST_MIN_WAIT,
+    DEFAULT_HOLD_SCROLL_MS, DriverCapabilities, DriverCapability, DriverCrashSignal, DriverError,
+    DriverFuture, EnvStack, FailedStepContext, FailureClassifier, FlowExecutionConfig,
+    FlowExecutor, FlowParseError, KeyPress, LaunchOptions, MAX_INTERPOLATED_BYTES,
+    ObservationSource, OpenLinkOptions, PlatformDriver, PointSpec, Selector, SelectorError,
+    StepFailureKind, SwipeParams, SynthesizedAttemptsJunitInput, SynthesizedJunitInput,
+    UiHierarchy, UiNode, UiPoint, UiRect, UiSize, VisibleContext, WaitSelectorOutcome,
+    WaitSelectorRequest, build_visible_context, count_assertions_in_closure,
+    count_assertions_in_flow_yaml, hash_hierarchy_nodes, merge_junit_suites, parse_flow,
+    prepare_junit, redact_junit, redact_junit_with_redactors, reports_failure,
+    synthesized_attempts_junit, synthesized_batch_junit, synthesized_junit, wait_local,
+    write_errored_junit,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -3015,6 +3016,7 @@ async fn round1_action_settled_fail_fast_vs_explicit_wait_timeout() {
     let mut cfg = FlowExecutionConfig::new(ws.path().to_path_buf());
     cfg.default_step_timeout = Duration::from_secs(5);
     cfg.action_fail_fast_settle_polls = Some(3);
+    cfg.action_fail_fast_min_wait = Duration::ZERO;
     let started_tap = Instant::now();
     let tap_out = FlowExecutor::new(cfg.clone())
         .execute_yaml(
@@ -3080,6 +3082,81 @@ async fn round1_action_settled_fail_fast_vs_explicit_wait_timeout() {
         started_trunc.elapsed() >= Duration::from_millis(130),
         "truncated screen must not fail fast early: {:?}",
         started_trunc.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn deja88_tap_waits_for_late_element_on_static_screen() {
+    // DEJA-88: right after launch the screen can look static (identical hashes) while a late
+    // element such as an iOS tab bar has not reached the accessibility tree yet. Settled
+    // fail-fast must not end the wait before `action_fail_fast_min_wait`.
+    let ws = TempDir::new("deja88-late-element");
+    let before = hierarchy_of(vec![node(
+        0,
+        None,
+        "screen.today",
+        "Today",
+        UiRect::new(0.0, 0.0, 390.0, 700.0),
+    )]);
+    let after = hierarchy_of(vec![
+        node(
+            0,
+            None,
+            "screen.today",
+            "Today",
+            UiRect::new(0.0, 0.0, 390.0, 700.0),
+        ),
+        node(
+            1,
+            None,
+            "tab.feed",
+            "Feed",
+            UiRect::new(130.0, 760.0, 130.0, 50.0),
+        ),
+    ]);
+    let yaml = "appId: dev.deja.checkout\n---\n- tapOn:\n    id: tab.feed\n";
+
+    let late_driver = |static_polls: usize| {
+        let driver = MockDriver::full();
+        for _ in 0..static_polls {
+            driver.push_hierarchy(before.clone());
+        }
+        driver.set_screen(after.clone());
+        driver
+    };
+
+    // Default config: six identical target-less polls, then the tab appears -> tap succeeds.
+    let driver = late_driver(6);
+    let cfg = FlowExecutionConfig::new(ws.path().to_path_buf());
+    assert_eq!(
+        cfg.action_fail_fast_min_wait,
+        DEFAULT_ACTION_FAIL_FAST_MIN_WAIT
+    );
+    let out = FlowExecutor::new(cfg.clone())
+        .execute_yaml(&driver, yaml, &CancellationToken::new())
+        .await;
+    assert!(out.passed, "{:#?}", out.failed_step);
+    assert!(
+        driver
+            .state
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .any(|e| matches!(e, DriverEvent::Tap(..))),
+        "tap must be dispatched once the late element appears"
+    );
+
+    // Without the floor the same screen sequence fails fast before the tab appears.
+    let mut no_floor = cfg;
+    no_floor.action_fail_fast_min_wait = Duration::ZERO;
+    let out_fast = FlowExecutor::new(no_floor)
+        .execute_yaml(&late_driver(6), yaml, &CancellationToken::new())
+        .await;
+    assert!(!out_fast.passed);
+    assert_eq!(
+        out_fast.failure.as_ref().map(|f| f.category),
+        Some(FailureCategory::Selector)
     );
 }
 

@@ -646,6 +646,10 @@ pub struct WaitSelectorRequest {
     /// consecutive identical non-truncated hierarchy hashes (used for action lookups like
     /// `tapOn`, left `None` for explicit waits like `extendedWaitUntil`/`assertVisible`).
     pub fail_fast_on_settle_polls: Option<usize>,
+    /// Minimum time a missing selector keeps polling before settled fail-fast may end the wait
+    /// (DEJA-88). A screen can stay static while a late element (for example an iOS tab bar
+    /// right after launch) has not reached the accessibility tree yet. Capped by `timeout`.
+    pub fail_fast_min_wait: Duration,
     pub timeout: Duration,
     pub include_system_ui: bool,
     pub return_hierarchy: bool,
@@ -664,6 +668,7 @@ impl WaitSelectorRequest {
             wait_stable: false,
             stable_polls: 2,
             fail_fast_on_settle_polls: None,
+            fail_fast_min_wait: Duration::ZERO,
             timeout,
             include_system_ui: false,
             return_hierarchy: true,

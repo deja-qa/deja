@@ -1538,11 +1538,16 @@ async fn run_flaky_retry_persists_flaky_failure_and_redacts_visible_context_and_
     ]);
     let factory = Arc::new(MockFactory::new(Some("ios-27.2"), driver));
 
-    let (deps, cap) = make_deps(
+    let (mut deps, cap) = make_deps(
         &ws.path,
         factory,
         default_probes(),
         CancellationToken::new(),
+    );
+    // This fixture fails attempt 1 through settled fail-fast; keep it immediate (DEJA-88).
+    deps.env.insert(
+        "DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS".to_string(),
+        "0".to_string(),
     );
     let code = run_cli_from_args(
         [
@@ -2563,11 +2568,16 @@ async fn regression_r1_f5_multi_retry_preserves_v1_summary_grammar_while_keeping
         miss_tree,
         hit_tree,
     ]);
-    let (deps, cap) = make_deps(
+    let (mut deps, cap) = make_deps(
         &ws.path,
         Arc::new(MockFactory::new(Some("ios-27.2"), driver)),
         default_probes(),
         CancellationToken::new(),
+    );
+    // This fixture fails attempt 1 through settled fail-fast; keep it immediate (DEJA-88).
+    deps.env.insert(
+        "DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS".to_string(),
+        "0".to_string(),
     );
     let code = run_cli_from_args(
         [
@@ -2708,11 +2718,16 @@ async fn regression_r1_f6_crash_probe_runs_once_normally_and_falls_back_when_flo
             detail: Some("SIGABRT".to_string()),
         });
     let calls_b = Arc::clone(&driver_b.crash_probe_calls);
-    let (deps_b, cap_b) = make_deps(
+    let (mut deps_b, cap_b) = make_deps(
         &ws.path,
         Arc::new(MockFactory::new(Some("ios-27.2"), driver_b)),
         default_probes(),
         CancellationToken::new(),
+    );
+    // This fixture fails attempt 1 through settled fail-fast; keep it immediate (DEJA-88).
+    deps_b.env.insert(
+        "DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS".to_string(),
+        "0".to_string(),
     );
     let code_b =
         run_cli_from_args(["deja", "run", "crash probe fallback", "--json"], &deps_b).await;

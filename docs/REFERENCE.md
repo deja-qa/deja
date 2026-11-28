@@ -158,6 +158,8 @@ workspaces.
 When a corresponding JSON executable/timeout field is omitted, `DEJA_OPENCLAW` and
 `DEJA_TIMEOUT_MS` supply defaults. `DEJA_MAESTRO` overrides the pinned engine (see [Engine](#engine)). `ANDROID_HOME`/
 `ANDROID_SDK_ROOT` and `JAVA_HOME` come from the environment and are not serialized into reports.
+`DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS` (`0` to `30000`, default `3000`) sets how long a missing `tapOn`, `longPressOn`
+or `doubleTapOn` target keeps polling before a static screen can end the wait early (DEJA-88). The step timeout still caps it.
 The spike also recognizes its more specific repair override; the production config's documented
 budget is `repair.timeBudgetMs`.
 

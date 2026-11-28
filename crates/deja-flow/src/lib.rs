@@ -35,8 +35,9 @@ pub use driver::{
     UiRect, UiSize, WaitSelectorOutcome, WaitSelectorRequest,
 };
 pub use executor::{
-    DEFAULT_ACTION_FAIL_FAST_SETTLE_POLLS, DEFAULT_HOLD_SCROLL_MS, EnvStack, FlowExecutionConfig,
-    FlowExecutionError, FlowExecutionOutcome, FlowExecutor, MAX_FLOW_DEPTH, MAX_INTERPOLATED_BYTES,
+    DEFAULT_ACTION_FAIL_FAST_MIN_WAIT, DEFAULT_ACTION_FAIL_FAST_SETTLE_POLLS,
+    DEFAULT_HOLD_SCROLL_MS, EnvStack, FlowExecutionConfig, FlowExecutionError,
+    FlowExecutionOutcome, FlowExecutor, MAX_FLOW_DEPTH, MAX_INTERPOLATED_BYTES,
     MAX_REPEAT_ITERATIONS, MAX_RETRIES,
 };
 pub use junit::{

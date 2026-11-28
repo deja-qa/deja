@@ -65,6 +65,11 @@ pub const DEFAULT_HOLD_SCROLL_MS: u64 = 150;
 /// action selector (`tapOn`/`longPressOn`/`doubleTapOn`) fails fast.
 pub const DEFAULT_ACTION_FAIL_FAST_SETTLE_POLLS: usize = 3;
 
+/// Default minimum time a missing action selector keeps polling before settled fail-fast may
+/// end the wait (DEJA-88). Late elements such as an iOS tab bar right after `launchApp` can
+/// enter the accessibility tree after the screen already looks static.
+pub const DEFAULT_ACTION_FAIL_FAST_MIN_WAIT: Duration = Duration::from_secs(3);
+
 /// Errors emitted internally during interpolation, confinement, or execution limits.
 #[derive(Debug, Error)]
 pub enum FlowExecutionError {
@@ -257,6 +262,9 @@ pub struct FlowExecutionConfig {
     /// Explicit waits (`extendedWaitUntil`, `assertVisible`, `assertNotVisible`) ignore this and
     /// always wait up to their timeout.
     pub action_fail_fast_settle_polls: Option<usize>,
+    /// Minimum time a missing action selector keeps polling before settled fail-fast applies
+    /// (capped by the step timeout). See [`DEFAULT_ACTION_FAIL_FAST_MIN_WAIT`].
+    pub action_fail_fast_min_wait: Duration,
     pub include_system_ui: bool,
     pub redactor: Redactor,
     pub provider_redactor: ProviderKeyRedactor,
@@ -288,6 +296,7 @@ impl FlowExecutionConfig {
             default_animation_timeout: DEFAULT_ANIMATION_TIMEOUT,
             flow_timeout: None,
             action_fail_fast_settle_polls: Some(DEFAULT_ACTION_FAIL_FAST_SETTLE_POLLS),
+            action_fail_fast_min_wait: DEFAULT_ACTION_FAIL_FAST_MIN_WAIT,
             include_system_ui: false,
             redactor: create_redactor(&ws_str, None, &[]),
             provider_redactor: provider_key_redactor(std::iter::empty::<(&str, &str)>()),
@@ -1759,6 +1768,7 @@ impl FlowExecutor {
             wait_stable: false,
             stable_polls: 2,
             fail_fast_on_settle_polls,
+            fail_fast_min_wait: self.config.action_fail_fast_min_wait,
             timeout,
             include_system_ui: self.config.include_system_ui,
             return_hierarchy: true,
