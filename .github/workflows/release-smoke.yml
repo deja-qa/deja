@@ -49,8 +49,11 @@ jobs:
         run: scripts/release-smoke.sh target/release/deja
       - name: TEMP DEJA-70 diagnose Linux SIGKILL (remove before merge)
         if: failure() && runner.os == 'Linux'
+        timeout-minutes: 6
         run: |
           sudo apt-get install -y -qq strace >/dev/null
-          ls -la /usr/bin/chromium /bin/kill; readlink -f /usr/bin/chromium; /bin/kill --version || true
-          DEJA_SMOKE_STEP_TIMEOUT=60 strace -f -tt -e trace=kill,tgkill,tkill,execve -e signal=SIGKILL,SIGTERM -o /tmp/strace.txt scripts/release-smoke.sh target/release/deja || true
-          grep -E 'kill\(|tgkill|execve\("/bin/kill|SIGKILL|SIGTERM|\+\+\+ killed' /tmp/strace.txt | tail -60
+          timeout -s KILL 150 strace -f -tt -e trace=kill,tgkill,tkill,execve,exit_group -e signal=SIGKILL,SIGTERM -o /tmp/strace.txt env DEJA_SMOKE_STEP_TIMEOUT=60 scripts/release-smoke.sh target/release/deja || true
+          echo "=== kill/tgkill/execve-kill/SIGKILL lines"
+          grep -nE 'kill\(|tgkill\(|execve\("/bin/kill|SIGKILL|killed by' /tmp/strace.txt | tail -60 || true
+          echo "=== dmesg"
+          sudo dmesg | tail -20 || true
