@@ -465,6 +465,7 @@ fn default_config(ws: &TempWs, build_path: Option<PathBuf>) -> McpServerConfig {
         verification_timeout_ms: 15_000,
         retries: 0,
         crash_report_grace_ms: 0,
+        action_fail_fast_min_wait_ms: None,
         crash_report_dir: None,
         disable_animations: true,
         stale_build: None,

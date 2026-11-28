@@ -92,6 +92,9 @@ pub struct McpServerConfig {
     pub verification_timeout_ms: u64,
     pub retries: u8,
     pub crash_report_grace_ms: u64,
+    /// Optional `DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS` override (`0..=30_000`, validated by the CLI)
+    /// for how long a missing action selector polls before settled fail-fast applies (DEJA-88).
+    pub action_fail_fast_min_wait_ms: Option<u64>,
     pub crash_report_dir: Option<PathBuf>,
     pub disable_animations: bool,
     pub stale_build: Option<StaleBuildPolicy>,
