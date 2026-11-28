@@ -47,3 +47,10 @@ jobs:
         run: cargo build --locked --release --bin deja
       - name: Clean-PATH behavioral smoke (remember, warm run, gate, deja-summary v=1)
         run: scripts/release-smoke.sh target/release/deja
+      - name: TEMP DEJA-70 diagnose Linux SIGKILL (remove before merge)
+        if: failure() && runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y -qq strace >/dev/null
+          ls -la /usr/bin/chromium /bin/kill; readlink -f /usr/bin/chromium; /bin/kill --version || true
+          DEJA_SMOKE_STEP_TIMEOUT=60 strace -f -tt -e trace=kill,tgkill,tkill,execve -e signal=SIGKILL,SIGTERM -o /tmp/strace.txt scripts/release-smoke.sh target/release/deja || true
+          grep -E 'kill\(|tgkill|execve\("/bin/kill|SIGKILL|SIGTERM|\+\+\+ killed' /tmp/strace.txt | tail -60
