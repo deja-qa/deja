@@ -99,6 +99,9 @@ pub struct LoadedConfig {
     pub timeout_ms: u64,
     /// Independent verification timeout in milliseconds.
     pub verification_timeout_ms: u64,
+    /// Optional `DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS` override (`0..=30_000`) for how long a missing
+    /// action selector keeps polling before settled fail-fast applies (DEJA-88).
+    pub action_fail_fast_min_wait_ms: Option<u64>,
     /// Configured default retry count after initial failure.
     pub retries: u8,
     /// iOS `.ips` crash report grace period in milliseconds (`0..=120_000`).
@@ -400,6 +403,19 @@ pub fn load_config(opts: &LoadConfigOptions<'_>) -> Result<LoadedConfig, ConfigE
         .or(legacy_maestro_timeout)
         .or(env_timeout)
         .unwrap_or(DEFAULT_TIMEOUT_MS);
+
+    let action_fail_fast_min_wait_ms = match opts.env.get("DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS") {
+        None => None,
+        Some(raw) => {
+            let parsed = raw.trim().parse::<u64>().ok().filter(|ms| *ms <= 30_000);
+            if parsed.is_none() {
+                return Err(ConfigError(format!(
+                    "DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS must be an integer from 0 to 30000 (got {raw:?})"
+                )));
+            }
+            parsed
+        }
+    };
 
     let verification_timeout_ms = match obj.get("verificationTimeoutMs") {
         None | Some(Value::Null) => timeout_ms,
@@ -719,6 +735,7 @@ pub fn load_config(opts: &LoadConfigOptions<'_>) -> Result<LoadedConfig, ConfigE
         verification_timeout_ms,
         retries,
         crash_report_grace_ms,
+        action_fail_fast_min_wait_ms,
         crash_report_directory,
         disable_animations,
         env: flow_env,
@@ -955,6 +972,56 @@ mod tests {
             std::env::temp_dir().join(format!("deja-cfg-{name}-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         fs::canonicalize(&dir).unwrap()
+    }
+
+    #[test]
+    fn action_fail_fast_min_wait_env_is_bounded() {
+        let ws = temp_ws("ffmin");
+        let cfg = ws.join("deja.config.json");
+        fs::write(
+            &cfg,
+            r#"{"workspaceRoot":".","platform":"ios","appId":"dev.deja.app"}"#,
+        )
+        .unwrap();
+        let load = |value: Option<&str>| {
+            let mut env = BTreeMap::new();
+            if let Some(v) = value {
+                env.insert(
+                    "DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS".to_string(),
+                    v.to_string(),
+                );
+            }
+            load_config(&LoadConfigOptions {
+                cwd: &ws,
+                explicit_config: Some(&cfg),
+                capability: CommandCapability::Static,
+                device_override: None,
+                build_override: None,
+                env: &env,
+            })
+        };
+
+        assert_eq!(load(None).unwrap().action_fail_fast_min_wait_ms, None);
+        assert_eq!(
+            load(Some("0")).unwrap().action_fail_fast_min_wait_ms,
+            Some(0)
+        );
+        assert_eq!(
+            load(Some(" 1500 ")).unwrap().action_fail_fast_min_wait_ms,
+            Some(1500)
+        );
+        assert_eq!(
+            load(Some("30000")).unwrap().action_fail_fast_min_wait_ms,
+            Some(30_000)
+        );
+        for bad in ["30001", "-1", "", "fast"] {
+            let err = load(Some(bad)).unwrap_err();
+            assert!(
+                err.0.contains("DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS"),
+                "{bad:?}: {}",
+                err.0
+            );
+        }
     }
 
     #[test]

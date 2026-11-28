@@ -704,6 +704,9 @@ pub async fn execute_single_attempt_with_screenshot_dir(
     exec_cfg.app_id_override = Some(config.app_id.clone());
     exec_cfg.env = config.env.clone();
     exec_cfg.flow_timeout = Some(Duration::from_millis(timeout_ms));
+    if let Some(ms) = config.action_fail_fast_min_wait_ms {
+        exec_cfg.action_fail_fast_min_wait = Duration::from_millis(ms);
+    }
     exec_cfg.screenshot_dir_override = screenshot_dir_override.map(Path::to_path_buf);
     exec_cfg.redactor = redaction.redactor.clone();
     exec_cfg.provider_redactor = redaction.provider.clone();
