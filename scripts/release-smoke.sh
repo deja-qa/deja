@@ -41,7 +41,7 @@ fail() {
 }
 
 # Clean environment: only the system PATH, a scratch HOME, and an explicit browser when given.
-clean_env=(env -i PATH=/usr/bin:/bin HOME="$WORK/home" TMPDIR="$WORK/tmp")
+clean_env=(env -i PATH=/usr/bin:/bin HOME="$WORK/home" TMPDIR="$WORK/tmp" DEJA_LOG="${DEJA_SMOKE_LOG:-debug}")
 [[ -z "${DEJA_CHROME:-}" ]] || clean_env+=(DEJA_CHROME="$DEJA_CHROME")
 mkdir -p "$WORK/home" "$WORK/tmp"
 STEP_TIMEOUT="${DEJA_SMOKE_STEP_TIMEOUT:-240}"
@@ -52,7 +52,13 @@ import os, signal, subprocess, sys
 limit, cmd = int(sys.argv[1]), sys.argv[2:]
 proc = subprocess.Popen(cmd, start_new_session=True)
 try:
-    sys.exit(proc.wait(timeout=limit))
+    rc = proc.wait(timeout=limit)
+    if rc < 0:
+        print(f"release-smoke: killed by signal {-rc}: {' '.join(cmd)}", file=sys.stderr)
+        sys.exit(128 - rc)
+    if rc != 0:
+        print(f"release-smoke: exit {rc}: {' '.join(cmd)}", file=sys.stderr)
+    sys.exit(rc)
 except subprocess.TimeoutExpired:
     os.killpg(proc.pid, signal.SIGKILL)
     proc.wait()
