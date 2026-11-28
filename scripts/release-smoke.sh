@@ -25,13 +25,29 @@ PYTHON=/usr/bin/python3
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/deja-release-smoke.XXXXXX")"
 SERVER_PID=""
+# Kills every process whose command line contains the literal text $1 (a run's scratch path).
+# Chromium runs in its own process group, so it is found by its profile path, never by pattern.
+sweep() {
+  "$PYTHON" - "$1" <<'PY'
+import os, signal, subprocess, sys
+needle, me = sys.argv[1], os.getpid()
+out = subprocess.run(["/bin/ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout
+for line in out.splitlines():
+    pid_text, _, command = line.strip().partition(" ")
+    if pid_text.isdigit() and int(pid_text) != me and needle in command:
+        try:
+            os.kill(int(pid_text), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+PY
+}
 cleanup() {
   if [[ -n "$SERVER_PID" ]]; then
     kill "$SERVER_PID" 2>/dev/null || true
     wait "$SERVER_PID" 2>/dev/null || true
   fi
   # Anything still using this run's scratch dirs (a Chromium left by a timed-out step).
-  /usr/bin/pkill -KILL -f "$WORK/" 2>/dev/null || true
+  sweep "$WORK/" 2>/dev/null || true
   [[ -n "${DEJA_SMOKE_KEEP:-}" ]] || rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -55,27 +71,57 @@ bounded() {
   "$PYTHON" - "$STEP_TIMEOUT" "$@" <<'PY'
 import os, signal, subprocess, sys
 limit, cmd = int(sys.argv[1]), sys.argv[2:]
-proc = subprocess.Popen(cmd, start_new_session=True)
-try:
-    rc = proc.wait(timeout=limit)
-    if rc < 0:
-        print(f"release-smoke: killed by signal {-rc}: {' '.join(cmd)}", file=sys.stderr)
-        sys.exit(128 - rc)
-    if rc != 0:
-        print(f"release-smoke: exit {rc}: {' '.join(cmd)}", file=sys.stderr)
-    sys.exit(rc)
-except subprocess.TimeoutExpired:
-    os.killpg(proc.pid, signal.SIGTERM)
+tmpdir = os.environ.get("SMOKE_TMPDIR", "")
+
+def sweep():
+    if not tmpdir:
+        return
+    out = subprocess.run(["/bin/ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        pid_text, _, command = line.strip().partition(" ")
+        if pid_text.isdigit() and int(pid_text) != os.getpid() and tmpdir in command:
+            try:
+                os.kill(int(pid_text), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+def teardown(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
     try:
         proc.wait(timeout=15)
     except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
         proc.wait()
-    tmpdir = os.environ.get("SMOKE_TMPDIR", "")
-    if tmpdir:
-        subprocess.run(["/usr/bin/pkill", "-KILL", "-f", tmpdir], check=False)
+    sweep()
+
+proc = subprocess.Popen(cmd, start_new_session=True)
+
+def interrupted(signum, _frame):
+    teardown(proc)
+    print(f"release-smoke: interrupted by signal {signum}: {' '.join(cmd)}", file=sys.stderr)
+    sys.exit(128 + signum)
+
+for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(sig, interrupted)
+
+try:
+    rc = proc.wait(timeout=limit)
+except subprocess.TimeoutExpired:
+    teardown(proc)
     print(f"release-smoke: timed out after {limit}s: {' '.join(cmd)}", file=sys.stderr)
     sys.exit(124)
+if rc < 0:
+    print(f"release-smoke: killed by signal {-rc}: {' '.join(cmd)}", file=sys.stderr)
+    sys.exit(128 - rc)
+if rc != 0:
+    print(f"release-smoke: exit {rc}: {' '.join(cmd)}", file=sys.stderr)
+sys.exit(rc)
 PY
 }
 deja() { (cd "$WORK/ws" && SMOKE_TMPDIR="$WORK/tmp/" bounded "${clean_env[@]}" "$BIN" "$@"); }
@@ -83,15 +129,19 @@ deja() { (cd "$WORK/ws" && SMOKE_TMPDIR="$WORK/tmp/" bounded "${clean_env[@]}" "
 step "binary size and startup time"
 size="$(wc -c <"$BIN" | tr -d ' ')"
 (( size > 0 && size <= MAX_BYTES )) || fail "binary size $size bytes is outside 1..$MAX_BYTES"
-startup_ms="$("$PYTHON" - "$WORK/version.txt" "${clean_env[@]}" "$BIN" --version <<'PY2'
+startup_ms="$("$PYTHON" - "$WORK/version.txt" "$MAX_STARTUP_MS" "${clean_env[@]}" "$BIN" --version <<'PY2'
 import subprocess, sys, time
-out, cmd = sys.argv[1], sys.argv[2:]
+out, budget_ms, cmd = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
 start = time.monotonic()
 with open(out, "w") as fh:
-    subprocess.run(cmd, stdout=fh, check=True)
+    try:
+        subprocess.run(cmd, stdout=fh, check=True, timeout=budget_ms / 1000)
+    except subprocess.TimeoutExpired:
+        print(f"--version did not finish within {budget_ms} ms", file=sys.stderr)
+        sys.exit(1)
 print(int((time.monotonic() - start) * 1000))
 PY2
-)" || fail "--version"
+)" || fail "--version (startup budget ${MAX_STARTUP_MS} ms)"
 (( startup_ms <= MAX_STARTUP_MS )) || fail "--version took ${startup_ms} ms (limit ${MAX_STARTUP_MS} ms)"
 echo "size=${size} bytes startup=${startup_ms} ms $(cat "$WORK/version.txt")"
 grep -Eq '^deja [0-9]+\.[0-9]+\.[0-9]+' "$WORK/version.txt" || fail "unexpected --version output"

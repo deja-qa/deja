@@ -12,6 +12,9 @@ on:
       - "spikes/002-web-deja/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "crates/**"
+      - "drivers/**"
+      - "rust-toolchain*"
   workflow_dispatch:
 
 permissions:
