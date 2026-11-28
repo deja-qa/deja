@@ -75,7 +75,7 @@ PY
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-latest
             artifact_target: darwin-arm64
           # Linux release baseline: Ubuntu 22.04 (glibc >= 2.35), checked by scripts/release-smoke.sh.
           - os: ubuntu-22.04

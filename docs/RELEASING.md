@@ -10,7 +10,7 @@ create a GitHub release on your own. Everything below describes the steps for wh
 
 | File | Platform |
 | --- | --- |
-| `deja-<version>-darwin-arm64` | macOS on Apple silicon (built and smoke-checked on `macos-14`) |
+| `deja-<version>-darwin-arm64` | macOS on Apple silicon (built and smoke-checked on `macos-latest`) |
 | `deja-<version>-linux-x64` | Linux x86-64, `glibc >= 2.35` baseline (built and smoke-checked on `ubuntu-22.04`; the smoke test fails if the binary needs a newer glibc) |
 | `SHA256SUMS` | SHA-256 checksum of each binary above |
 

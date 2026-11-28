@@ -32,13 +32,35 @@ cleanup() {
 trap cleanup EXIT
 
 step() { printf '== %s\n' "$*"; }
-fail() { echo "release-smoke: FAIL: $*" >&2; exit 1; }
+fail() {
+  echo "release-smoke: FAIL: $*" >&2
+  for f in "$WORK"/*.out "$WORK"/*.err "$WORK/server.log"; do
+    [[ -s "$f" ]] && { echo "--- $(basename "$f")" >&2; tail -40 "$f" >&2; }
+  done
+  exit 1
+}
 
 # Clean environment: only the system PATH, a scratch HOME, and an explicit browser when given.
 clean_env=(env -i PATH=/usr/bin:/bin HOME="$WORK/home" TMPDIR="$WORK/tmp")
 [[ -z "${DEJA_CHROME:-}" ]] || clean_env+=(DEJA_CHROME="$DEJA_CHROME")
 mkdir -p "$WORK/home" "$WORK/tmp"
-deja() { (cd "$WORK/ws" && "${clean_env[@]}" "$BIN" "$@"); }
+STEP_TIMEOUT="${DEJA_SMOKE_STEP_TIMEOUT:-240}"
+# Runs a command with a time limit; on timeout kills its whole process group (Chromium included).
+bounded() {
+  "$PYTHON" - "$STEP_TIMEOUT" "$@" <<'PY'
+import os, signal, subprocess, sys
+limit, cmd = int(sys.argv[1]), sys.argv[2:]
+proc = subprocess.Popen(cmd, start_new_session=True)
+try:
+    sys.exit(proc.wait(timeout=limit))
+except subprocess.TimeoutExpired:
+    os.killpg(proc.pid, signal.SIGKILL)
+    proc.wait()
+    print(f"release-smoke: timed out after {limit}s: {' '.join(cmd)}", file=sys.stderr)
+    sys.exit(124)
+PY
+}
+deja() { (cd "$WORK/ws" && bounded "${clean_env[@]}" "$BIN" "$@"); }
 
 step "binary size and startup time"
 size="$(wc -c <"$BIN" | tr -d ' ')"
@@ -89,7 +111,7 @@ cat >"$WORK/ws/deja.config.json" <<JSON
   "timeoutMs": 120000
 }
 JSON
-(cd "$WORK/ws" && DEJA_WEB_PORT="$PORT" "$PYTHON" server.py >"$WORK/server.log" 2>&1) &
+(cd "$WORK/ws" && env -i PATH=/usr/bin:/bin DEJA_WEB_HOST=127.0.0.1 DEJA_WEB_PORT="$PORT" DEJA_FIXTURE_ORDER=WC-1001 "$PYTHON" server.py >"$WORK/server.log" 2>&1) &
 SERVER_PID=$!
 for _ in $(seq 1 50); do
   "$PYTHON" -c "import urllib.request,sys; urllib.request.urlopen('http://127.0.0.1:${PORT}/', timeout=1)" 2>/dev/null && break
@@ -100,7 +122,7 @@ done
 
 step "doctor --json"
 deja doctor --json >"$WORK/doctor.json" || { cat "$WORK/doctor.json" >&2; fail "doctor"; }
-"$PYTHON" -c 'import json,sys; json.load(open(sys.argv[1]))' "$WORK/doctor.json" || fail "doctor --json is not JSON"
+"$PYTHON" -c 'import json,sys; d=json.load(open(sys.argv[1])); [print("  %s: %s %s" % (c.get("name"), c.get("status"), c.get("detail",""))) for c in d.get("checks", [])]' "$WORK/doctor.json" || fail "doctor --json is not JSON"
 
 step "remember (cold verify)"
 deja remember checkout --flow flows/checkout.yaml --summary >"$WORK/remember.out" 2>"$WORK/remember.err" \
