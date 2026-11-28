@@ -1744,6 +1744,7 @@ impl FlowExecutor {
             false,
             timeout,
             fail_fast_on_settle_polls,
+            Duration::ZERO,
             state,
             cancel,
         )
@@ -1760,6 +1761,7 @@ impl FlowExecutor {
         require_hittable: bool,
         timeout: Duration,
         fail_fast_on_settle_polls: Option<usize>,
+        fail_fast_min_wait: Duration,
         state: &mut RuntimeState,
         cancel: &CancellationToken,
     ) -> Result<crate::driver::WaitSelectorOutcome, DriverError> {
@@ -1771,7 +1773,7 @@ impl FlowExecutor {
             wait_stable: false,
             stable_polls: 2,
             fail_fast_on_settle_polls,
-            fail_fast_min_wait: self.config.action_fail_fast_min_wait,
+            fail_fast_min_wait,
             timeout,
             include_system_ui: self.config.include_system_ui,
             return_hierarchy: true,
@@ -1931,6 +1933,8 @@ impl FlowExecutor {
                     require_hittable,
                     self.config.default_step_timeout,
                     self.config.action_fail_fast_settle_polls,
+                    // DEJA-88: only tap lookups wait for late targets; swipe keeps fail-fast.
+                    self.config.action_fail_fast_min_wait,
                     state,
                     cancel,
                 )

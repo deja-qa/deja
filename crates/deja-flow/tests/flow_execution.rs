@@ -3222,6 +3222,44 @@ async fn deja88_tap_waits_full_step_timeout_for_target_appearing_after_three_sec
 }
 
 #[tokio::test]
+async fn deja88_swipe_from_missing_origin_keeps_settled_fail_fast() {
+    // DEJA-88 round 3: the tap grace period must not change `swipe.from` lookups, which keep
+    // failing fast with `SelectorNotFound` and visible context on a static screen.
+    let ws = TempDir::new("deja88-swipe-fail-fast");
+    let driver = MockDriver::full();
+    driver.set_screen(hierarchy_of(vec![node(
+        0,
+        None,
+        "home",
+        "Home",
+        UiRect::new(0.0, 0.0, 390.0, 844.0),
+    )]));
+    let mut cfg = FlowExecutionConfig::new(ws.path().to_path_buf());
+    cfg.default_step_timeout = Duration::from_secs(5);
+    let started = Instant::now();
+    let out = FlowExecutor::new(cfg)
+        .execute_yaml(
+            &driver,
+            "appId: dev.deja.checkout\n---\n- swipe:\n    from:\n      id: missing_origin\n    direction: UP\n",
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(!out.passed);
+    assert_eq!(
+        out.failure.as_ref().map(|f| f.category),
+        Some(FailureCategory::Selector)
+    );
+    let failed = out.failed_step.as_ref().expect("failed step");
+    assert_eq!(failed.kind, StepFailureKind::SelectorNotFound);
+    assert!(failed.visible_context.is_some());
+    assert!(
+        started.elapsed() < Duration::from_millis(1_500),
+        "missing swipe origin should still fail fast, took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
 async fn round1_retry_tap_if_no_change_and_hold_scroll_capability() {
     let ws = TempDir::new("round1-retry-tap-and-hold");
 
