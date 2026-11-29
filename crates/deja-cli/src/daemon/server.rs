@@ -73,7 +73,7 @@ pub struct DaemonServer {
 }
 
 impl DaemonServer {
-    /// Lock `daemon.lock`, bind `deja.<pid>.sock.tmp` (`0o600`), rename to `deja.sock`, and
+    /// Lock `daemon.lock`, bind `deja.tmp` (`0o600`), rename to `deja.sock`, and
     /// atomically publish `daemon.json`. Once this returns `Ok`, clients can connect immediately.
     pub fn bind(
         paths: DaemonPaths,

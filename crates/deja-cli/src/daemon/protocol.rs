@@ -132,6 +132,34 @@ pub fn absolutize_chrome_env_paths_with_cwd(env: &mut BTreeMap<String, String>, 
     }
 }
 
+/// Resolve relative (and empty, which POSIX lookup treats as `.`) `PATH` entries against the
+/// caller's `cwd`. The shared daemon searches `PATH` from its own working directory, so a relative
+/// entry would otherwise find a different executable than the caller's runtime probe did.
+pub fn absolutize_path_env_with_cwd(env: &mut BTreeMap<String, String>, cwd: &Path) {
+    let Some(val) = env.get_mut("PATH") else {
+        return;
+    };
+    if val.is_empty() {
+        return;
+    }
+    let resolved: Vec<String> = val
+        .split(':')
+        .map(|entry| {
+            let p = Path::new(entry);
+            if entry.is_empty() {
+                cwd.to_string_lossy().into_owned()
+            } else if p.is_absolute() {
+                entry.to_string()
+            } else {
+                lexical_normalize(&cwd.join(p))
+                    .to_string_lossy()
+                    .into_owned()
+            }
+        })
+        .collect();
+    *val = resolved.join(":");
+}
+
 /// Resolve relative `DEJA_CHROME` / `CHROME_PATH` overrides against `std::env::current_dir()`.
 pub fn absolutize_chrome_env_paths(env: &mut BTreeMap<String, String>) {
     if let Ok(cwd) = std::env::current_dir() {
@@ -197,6 +225,7 @@ impl WireDriverContext {
         let mut deja_home = ctx.deja_home.clone();
         if let Some(cwd) = cwd {
             absolutize_chrome_env_paths_with_cwd(&mut env, cwd);
+            absolutize_path_env_with_cwd(&mut env, cwd);
             if let Some(home) = deja_home.as_mut()
                 && !home.as_os_str().is_empty()
                 && !home.is_absolute()
@@ -216,7 +245,12 @@ impl WireDriverContext {
             platform: ctx.platform.clone(),
             device: ctx.device.clone(),
             app_id: ctx.app_id.clone(),
-            build_path: ctx.build_path.clone(),
+            // `staged_build` cannot cross the wire, so send its immutable copy as the bundle the
+            // daemon validates; the source `build_path` may be mid-rebuild.
+            build_path: ctx
+                .staged_build
+                .as_ref()
+                .map_or_else(|| ctx.build_path.clone(), |s| s.app_path().to_path_buf()),
             expected_build_fingerprint: ctx.expected_build_fingerprint.clone(),
             workspace_root: ctx.workspace_root.clone(),
             disable_animations: ctx.disable_animations,
@@ -820,6 +854,19 @@ mod tests {
         abs_ctx.deja_home = Some(PathBuf::from("/abs/home"));
         let wire = WireDriverContext::from_driver_context_with_cwd(&abs_ctx, caller);
         assert_eq!(wire.deja_home.as_deref(), Some(Path::new("/abs/home")));
+    }
+
+    #[test]
+    fn relative_and_empty_path_entries_resolve_against_caller_cwd() {
+        let mut env = BTreeMap::from([(
+            "PATH".to_string(),
+            "bin:/usr/bin::./tools/../node_modules/.bin".to_string(),
+        )]);
+        absolutize_path_env_with_cwd(&mut env, Path::new("/wt/caller-b"));
+        assert_eq!(
+            env.get("PATH").map(String::as_str),
+            Some("/wt/caller-b/bin:/usr/bin:/wt/caller-b:/wt/caller-b/node_modules/.bin")
+        );
     }
 
     #[test]

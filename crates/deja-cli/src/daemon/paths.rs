@@ -582,13 +582,16 @@ mod unix_impl {
         }
     }
 
-    /// Atomically bind `deja.<pid>.sock.tmp`, `chmod 0o600`, and `rename` to `deja.sock`.
+    /// Basename of the temporary bind path. It is no longer than `deja.sock`, so any directory
+    /// whose published socket path passed [`validate_socket_path_len`] can also bind it. A fixed
+    /// name is safe because only the [`DaemonLock`] holder binds.
+    pub const TEMP_SOCKET_NAME: &str = "deja.tmp";
+
+    /// Atomically bind [`TEMP_SOCKET_NAME`], `chmod 0o600`, and `rename` to `deja.sock`.
     /// Caller MUST hold [`DaemonLock`] and have validated `daemon_dir`.
     pub fn bind_daemon_socket(paths: &DaemonPaths) -> Result<UnixListener, DaemonPathError> {
         validate_daemon_dir_secure(&paths.dir)?;
-        let tmp_sock = paths
-            .dir
-            .join(format!("deja.{}.sock.tmp", std::process::id()));
+        let tmp_sock = paths.dir.join(TEMP_SOCKET_NAME);
         validate_socket_path_len(&tmp_sock)?;
 
         if let Ok(lmeta) = fs::symlink_metadata(&tmp_sock) {

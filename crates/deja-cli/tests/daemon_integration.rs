@@ -2423,3 +2423,33 @@ async fn regression_deja78_auto_start_respawns_after_old_daemon_releases_lock_mi
         .unwrap();
     assert_lock_released(&paths).await;
 }
+
+#[tokio::test]
+async fn regression_r2_f5_daemon_binds_when_published_socket_path_is_at_the_limit() {
+    // Path validation accepts `deja.sock` up to 103 bytes, so the temporary bind name must not be
+    // longer than `deja.sock`, or startup fails for an accepted directory.
+    let base = ShortDaemonDir::new("r2-len");
+    let suffix = "/deja.sock";
+    let base_len = base.path().as_os_str().len();
+    let pad = 103 - suffix.len() - base_len - 1;
+    let long_dir = base.path().join("p".repeat(pad));
+    let paths = DaemonPaths::from_dir(long_dir.clone()).unwrap();
+    assert_eq!(paths.socket.as_os_str().len(), 103);
+    std::fs::create_dir_all(base.path()).unwrap();
+    std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mock = DaemonMockFactory::new(Arc::new(|_, _| DaemonMockDriver::new("ios")));
+    let server = DaemonServer::bind(
+        paths.clone(),
+        mock as Arc<dyn DriverFactory>,
+        Duration::from_secs(60),
+    )
+    .expect("daemon must bind when the published socket path is within the limit");
+    let cancel = CancellationToken::new();
+    let cancel_c = cancel.clone();
+    let srv = tokio::spawn(async move { server.run(cancel_c).await });
+    let client = DaemonClient::connect(&paths).await.unwrap();
+    client.ping(&CancellationToken::new()).await.unwrap();
+    cancel.cancel();
+    srv.await.unwrap();
+}

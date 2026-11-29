@@ -3706,3 +3706,66 @@ async fn regression_deja78_daemon_lease_release_forces_reinstall_on_next_call() 
 
     client.close_and_join().await;
 }
+
+#[tokio::test]
+async fn regression_r2_f2_cancelled_queued_request_does_not_wait_for_lock_holder() {
+    // A request cancelled while queued behind `exec_mutex` never acquired the lock, so it must
+    // answer immediately instead of re-taking the lock for lease cleanup after the holder finishes.
+    let ws = TempWs::new("r2-queued-cancel");
+    let build_file = ws.write_bytes("build/App.bin", b"v1");
+    let launch_started = Arc::new(Notify::new());
+    let unblock_launch = Arc::new(Notify::new());
+    let tree = make_hierarchy(TEST_APP_ID, vec![make_node(1, "ready", "Ready")]);
+    let driver = MockDriver::new(vec![tree])
+        .with_blocking_launch(launch_started.clone(), unblock_launch.clone());
+    let factory = Arc::new(MockFactory::new(Some("ios-27.2"), driver));
+    let mut client = McpTestClient::spawn(
+        default_config(&ws, Some(build_file)),
+        factory,
+        FramingMode::NewlineDelimited,
+        CancellationToken::new(),
+    );
+
+    // 1. Request 1 takes `exec_mutex` and blocks in launchApp.
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "deja_exec_batch", "arguments": { "steps": ["launchApp"] } }
+        }))
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), launch_started.notified())
+        .await
+        .expect("first launch should start");
+
+    // 2. Request 2 queues behind the lock, then is cancelled.
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "deja_exec_batch", "arguments": { "steps": ["launchApp"] } }
+        }))
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "$/cancelRequest",
+            "params": { "id": 2 }
+        }))
+        .await;
+
+    // 3. The cancellation answers while request 1 still holds the lock.
+    let cancelled = tokio::time::timeout(Duration::from_secs(2), client.recv())
+        .await
+        .expect("queued request cancellation must not wait for the lock holder");
+    assert_eq!(cancelled["id"], 2);
+    assert_eq!(cancelled["error"]["code"], -32800);
+
+    unblock_launch.notify_one();
+    let first = client.recv().await;
+    assert_eq!(first["id"], 1);
+    client.close_and_join().await;
+}
