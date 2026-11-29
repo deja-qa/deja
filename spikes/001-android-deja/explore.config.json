@@ -4,8 +4,8 @@
   "platform": "android",
   "buildPath": "app/build/outputs/apk/debug/app-debug.apk",
   "device": "emulator-5554",
-  "openClawModel": "cerebras/moonshotai-kimi-k3.1-pro-trial",
-  "openClawBaseUrl": "https://api.cerebras.ai/v1",
+  "model": "cerebras/moonshotai-kimi-k3.1-pro-trial",
+  "modelBaseUrl": "https://api.cerebras.ai/v1",
   "explorationTimeoutSeconds": 900,
   "verificationTimeoutMs": 120000,
   "fixtureCredentials": [

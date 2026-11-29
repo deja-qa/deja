@@ -2,33 +2,29 @@
 
 <p align="center">
 Explore an app once with an AI model. Replay the test later with no model at all.<br>
-Déjà (formerly WalkCache) turns one verified run into a Maestro test that you own.
+Déjà (formerly WalkCache) turns one verified run into a plain test file that you own.
 </p>
 
 <p align="center">
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-Apache%202.0-blue.svg"/></a>
   <a href="https://github.com/seankim-android/deja/actions/workflows/portable-checks.yml"><img alt="Portable checks" src="https://github.com/seankim-android/deja/actions/workflows/portable-checks.yml/badge.svg"/></a>
-  <img alt="Kimi K3.1 Pro" src="https://img.shields.io/badge/Kimi-K3.1%20Pro-black.svg"/>
-  <img alt="Cerebras" src="https://img.shields.io/badge/Cerebras-inference-orange.svg"/>
-  <img alt="OpenClaw" src="https://img.shields.io/badge/OpenClaw-agent-red.svg"/>
-  <img alt="Maestro 2.12" src="https://img.shields.io/badge/Maestro-2.12-purple.svg"/>
 </p>
 
 <p align="center"><img src="demo/deja-preview.gif" width="80%"/></p>
 
-<p align="center">All four steps, sped up 1.5x and silent. The full narrated demo is 55 s (link below). Built for the Cerebras x Kimi K3.1 Pro x OpenClaw hackathon (Nov 2026).</p>
+<p align="center">All four steps, sped up 1.5x and silent. The full narrated demo is 55 s (link below). First built at the Cerebras x Kimi K3.1 Pro x OpenClaw hackathon (Nov 2026). Déjà is no longer tied to any of them.</p>
 
 <p align="center">Watch the full demo: <a href="demo/deja-demo.mp4">demo/deja-demo.mp4</a> · <a href="https://x.com/kssc0112/status/2124667198837059953">X post</a> · <a href="https://www.reddit.com/r/Cerebras/comments/1y34xuv/i_made_kimi_k31_pro_on_cerebras_test_my_app_once/">r/cerebras post</a> · <a href="https://discord.com/channels/1085960591052644463/1574227471706886236">Discord post</a></p>
 
 ## How it works
 
-1. **Explore once.** Kimi K3.1 Pro on Cerebras drives the app through OpenClaw and Maestro. It writes a Maestro YAML test.
-2. **Verify.** Déjà runs the YAML again on its own. It saves the test only if every check passes.
-3. **Replay.** Later runs replay the saved YAML with zero model calls. A changed selector gets one small, scoped repair. A real product bug still fails.
+1. **Explore once.** A model you choose drives the app and writes a test.
+2. **Verify.** Déjà runs the test again on its own. It saves the test only if every check passes.
+3. **Replay.** Later runs replay the saved test with zero model calls. A changed selector gets one small, scoped repair. A real product bug still fails.
 
 ```mermaid
 flowchart LR
-  A[Explore with Kimi] --> B[Maestro YAML]
+  A[Explore with a model] --> B[Test file]
   B --> C{Verify: all checks pass?}
   C -- no --> X[Reject]
   C -- yes --> D[Saved test]
@@ -38,18 +34,29 @@ flowchart LR
   E -- product bug --> G[Fail]
 ```
 
-## Bring your own model
+## Swappable parts
 
-Kimi K3.1 Pro on Cerebras is the default, but the model is a setting. Cold exploration runs through OpenClaw, so you can point Déjà at any model that has an OpenAI-compatible chat API with tool calls. Set two fields in `deja.config.json`:
+Déjà's core does not depend on a particular model or test runner. Each part sits behind an interface in `@deja-qa/core`:
+
+| Part | Interface | Built in today |
+| --- | --- | --- |
+| Model | set in config | Any model with an OpenAI-compatible chat API and tool calls |
+| Explorer | `WalkExplorer` | An OpenClaw agent driving the app through Maestro MCP (the only explorer so far) |
+| Runner | `WalkRunner` | Maestro 2.12 (writes and replays Maestro YAML) |
+| Store | `WalkStore` | Local files, SQLite |
+
+Maestro is the only runner shipped so far, and selector repair works on Maestro YAML. OpenClaw is the only explorer shipped so far. A different runner or explorer means writing a new `WalkRunner` or `WalkExplorer`. Neither needs changes to the core.
+
+With the built-in explorer, you choose the model with two fields in `deja.config.json`:
 
 ```json
 {
-  "openClawModel": "cerebras/moonshotai-kimi-k3.1-pro-trial",
-  "openClawBaseUrl": "https://api.cerebras.ai/v1"
+  "model": "your-provider/your-model",
+  "modelBaseUrl": "https://api.your-provider.example/v1"
 }
 ```
 
-`openClawModel` is `provider/model`, and `openClawBaseUrl` must be an `https://` URL. OpenClaw reads the provider key from its own settings, so Déjà never stores it. Replay never needs a model, so changing the model only changes how a test is first learned. We have only measured Kimi K3.1 Pro on Cerebras. Other models should work but are not tested yet.
+`model` is `provider/model`, and `modelBaseUrl` must be an `https://` URL. Optional `modelContextWindow`, `modelMaxTokens` and `modelReasoning` describe the model to the explorer. The defaults are 262144, 32768 and `true`, so set them lower for a smaller model. The old key names `openClawModel` and `openClawBaseUrl` still work. OpenClaw reads the provider key from its own settings, so Déjà never stores it. Replay never needs a model, so changing the model only changes how a test is first learned.
 
 ## Use cases
 
@@ -57,13 +64,13 @@ Kimi K3.1 Pro on Cerebras is the default, but the model is a setting. Cold explo
 - **Smoke tests on every pull request.** Replay sign-in and checkout on each PR. The model is only called again when a flow is new.
 - **Small UI changes.** When a button ID changes, Déjà makes one scoped fix and shows the diff, so a rename does not break the suite.
 - **Guarding real bugs.** A wrong price or a missing order still fails the test. Déjà never repairs a product bug into a pass.
-- **Agent frameworks.** An agent can learn a UI walk once and reuse it as a plain Maestro file, which any team can read and run without Déjà.
+- **Agent frameworks.** An agent can learn a UI walk once and reuse it as a plain test file (a Maestro flow today), which any team can read and run without Déjà.
 
 Today, learning and repair work on Android only. Chromium and iOS can replay a saved test. See [Limits](#limits).
 
 ## Results
 
-All numbers come from the saved run reports in `demo/live-evidence/`.
+All numbers come from the saved run reports in `demo/live-evidence/`. They were measured with the hackathon setup: Kimi K3.1 Pro on Cerebras for exploration and Maestro 2.12 as the runner. Other models should work but have not been measured yet.
 
 <p align="center"><img src="docs/results-chart.svg" alt="Bar charts of model calls and duration per run: Android cold explore 13 calls, 97.9 s; Android warm replay 0 calls, 26.1 s; Android stale selector repair 0 calls, 66.9 s; Chromium warm replay 0 calls, 36.6 s" width="100%"/></p>
 
@@ -97,8 +104,8 @@ alias deja="bun $PWD/apps/cli/deja.ts"
   "platform": "android",
   "buildPath": "app/build/outputs/apk/debug/app-debug.apk",
   "device": "emulator-5554",
-  "openClawModel": "cerebras/moonshotai-kimi-k3.1-pro-trial",
-  "openClawBaseUrl": "https://api.cerebras.ai/v1",
+  "model": "your-provider/your-model",
+  "modelBaseUrl": "https://api.your-provider.example/v1",
   "explorationTimeoutSeconds": 900,
   "verificationTimeoutMs": 120000,
   "fixtureCredentials": []
@@ -145,7 +152,7 @@ bun ../../apps/cli/deja.ts remember checkout \
 bun ../../apps/cli/deja.ts run checkout --config deja.config.json
 ```
 
-For cold exploration, set up OpenClaw with a Cerebras credential. Then run `explore checkout`. If you already have a `.deja` folder, move it aside first. More steps are in [docs/REFERENCE.md](docs/REFERENCE.md).
+For cold exploration, set up OpenClaw with your provider's key and set `model` and `modelBaseUrl` in `deja.config.json` (the demo config still points at the hackathon model). Then run `explore checkout`. If you already have a `.deja` folder, move it aside first. More steps are in [docs/REFERENCE.md](docs/REFERENCE.md).
 
 ## CLI
 
@@ -162,9 +169,9 @@ Options, config fields and exit codes are in [docs/REFERENCE.md](docs/REFERENCE.
 ## Tech stack
 
 - Bun and TypeScript
-- OpenClaw
-- Kimi K3.1 Pro on Cerebras (`moonshotai-kimi-k3.1-pro-trial`)
-- Maestro 2.12
+- OpenClaw (built-in explorer)
+- Any OpenAI-compatible model with tool calls
+- Maestro 2.12 (built-in runner)
 - MCP SDK
 - React viewer (read-only, optional)
 

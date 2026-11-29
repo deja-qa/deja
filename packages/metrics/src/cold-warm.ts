@@ -83,7 +83,7 @@ export const METRIC_BOUNDARIES = {
     included: [
       'Bun/CLI startup, configuration loading, APK fingerprinting, and attempt setup.',
       'The exploration-phase adb pm clear device setup.',
-      'The complete OpenClaw/Kimi exploration, Maestro MCP activity, and candidate authoring.',
+      'The complete OpenClaw model exploration, Maestro MCP activity, and candidate authoring.',
       'The verification-phase adb pm clear and independent WALK-002 clearState Maestro execution.',
       'Atomic verified-flow persistence and report writing.',
     ],

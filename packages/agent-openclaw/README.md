@@ -9,14 +9,14 @@ openclaw agent exec
   --message-file <attempt>/prompt.txt
   --cwd <attempt>/workspace
   --config <attempt>/openclaw-config.json
-  --model cerebras/moonshotai-kimi-k3.1-pro-trial
+  --model <provider>/<model>
   --thinking off
   --code-mode direct
   --timeout 900
   --json
 ```
 
-The pinned config declares the exact Cerebras HTTPS endpoint/model catalog entry and a single stdio MCP server. `scripts/maestro-mcp-proxy.ts` launches `maestro --no-ansi --device <device> mcp`, forwards JSON-RPC, and records bounded metadata for initialize/list/call/response activity. Local tools are allowlisted; cloud, viewer, and external flow-file inputs are excluded. Inline YAML is hashed rather than copied into the MCP activity log.
+The pinned config declares the configured provider's HTTPS endpoint/model catalog entry (from `model`, `modelBaseUrl` and the optional `modelContextWindow`, `modelMaxTokens` and `modelReasoning`) and a single stdio MCP server. `scripts/maestro-mcp-proxy.ts` launches `maestro --no-ansi --device <device> mcp`, forwards JSON-RPC, and records bounded metadata for initialize/list/call/response activity. Local tools are allowlisted; cloud, viewer, and external flow-file inputs are excluded. Inline YAML is hashed rather than copied into the MCP activity log.
 
 The explorer receives only the goal, explicit app/device configuration, and values under `fixtureCredentials`. Its tool policy is `maestro__*`; filesystem, shell, web, memory, sessions, reference flows, app source, and successful memory are not provided. `--cwd` is an empty attempt workspace with workspace context injection disabled. The final response must be only candidate YAML. The parent validates the exact app ID, a `launchApp` `clearState: true`, and a visible assertion, then writes the YAML only to `<attempt>/candidate.yaml`.
 

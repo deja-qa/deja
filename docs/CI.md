@@ -52,7 +52,7 @@ for these checks. `scripts/validate-release-artifacts.ts` must run against the c
 
 ## Platform integration is intentionally not a portable CI claim
 
-Android emulators, OpenClaw/Kimi provider credentials, and Maestro's experimental Chromium driver are
+Android emulators, OpenClaw model-provider credentials, and Maestro's experimental Chromium driver are
 not available to this portable job. CI does **not** relabel fake runner tests as real Android/Web runs.
 The actual local executions remain separately curated:
 

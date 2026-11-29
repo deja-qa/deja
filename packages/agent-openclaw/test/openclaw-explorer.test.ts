@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import {
   extractCandidateYaml,
+  loadModelConfiguration,
   runColdExploration,
   validateCandidate,
   type ColdExploreHooks,
@@ -47,8 +48,13 @@ async function fixture(goal = 'checkout') {
       { label: 'Fixture email', value: 'qa@example.com' },
       { label: 'Fixture password', value: 'testing123' },
     ],
-    openClawModel: 'cerebras/moonshotai-kimi-k3.1-pro-trial',
-    openClawBaseUrl: 'https://api.cerebras.ai/v1',
+    model: {
+      id: 'example-provider/example-model',
+      baseUrl: 'https://api.example-provider.test/v1',
+      contextWindow: 131_072,
+      maxTokens: 8_192,
+      reasoning: false,
+    },
     explorationTimeoutSeconds: 30,
     verificationTimeoutMs: 120_000,
   }
@@ -131,7 +137,11 @@ describe('self-contained OpenClaw cold exploration', () => {
       expect(captured.args).toContain('--config')
       expect(captured.config.tools.allow).toEqual(['maestro__*'])
       expect(captured.config.tools.fs.workspaceOnly).toBe(true)
-      expect(captured.config.models.providers.cerebras.baseUrl).toBe('https://api.cerebras.ai/v1')
+      expect(captured.config.models.providers['example-provider']).toMatchObject({
+        baseUrl: 'https://api.example-provider.test/v1',
+        models: [{ id: 'example-model', contextWindow: 131_072, maxTokens: 8_192, reasoning: false }],
+      })
+      expect(captured.args).toContain('example-provider/example-model')
       expect(captured.config.agents.defaults.contextInjection).toBe('never')
       expect(captured.config.mcp.servers.maestro.toolFilter.include).not.toContain('run_on_cloud')
       expect(captured.config.mcp.servers.maestro.cwd).toBe(join(options.attemptDirectory, 'workspace'))
@@ -229,5 +239,48 @@ describe('self-contained OpenClaw cold exploration', () => {
     } finally {
       await cleanup(temporary)
     }
+  })
+})
+
+describe('exploration model configuration', () => {
+  const base = { model: 'any-provider/any-model', modelBaseUrl: 'https://api.any-provider.test/v1' }
+
+  test('reads model and modelBaseUrl with defaults for the tuning fields', () => {
+    expect(loadModelConfiguration(base)).toEqual({
+      id: 'any-provider/any-model',
+      baseUrl: 'https://api.any-provider.test/v1',
+      contextWindow: 262_144,
+      maxTokens: 32_768,
+      reasoning: true,
+    })
+  })
+
+  test('applies configured tuning fields', () => {
+    expect(loadModelConfiguration({
+      ...base, modelContextWindow: 32_000, modelMaxTokens: 4_096, modelReasoning: false,
+    })).toMatchObject({ contextWindow: 32_000, maxTokens: 4_096, reasoning: false })
+  })
+
+  test('still accepts the old openClawModel and openClawBaseUrl keys', () => {
+    expect(loadModelConfiguration({
+      openClawModel: 'old-provider/old-model',
+      openClawBaseUrl: 'https://api.old-provider.test/v1',
+    })).toMatchObject({ id: 'old-provider/old-model', baseUrl: 'https://api.old-provider.test/v1' })
+    expect(loadModelConfiguration({ ...base, openClawModel: base.model }).id).toBe(base.model)
+  })
+
+  test('rejects conflicting old and new keys instead of picking one', () => {
+    expect(() => loadModelConfiguration({ ...base, openClawModel: 'other/model' }))
+      .toThrow('both model and its old name openClawModel')
+  })
+
+  test('rejects missing, malformed, or non-HTTPS values', () => {
+    expect(() => loadModelConfiguration({})).toThrow('provider/model')
+    expect(() => loadModelConfiguration({ ...base, model: 'no-provider' })).toThrow('provider/model')
+    expect(() => loadModelConfiguration({ ...base, model: '/model' })).toThrow('provider/model')
+    expect(() => loadModelConfiguration({ ...base, modelBaseUrl: 'http://insecure.test' })).toThrow('HTTPS')
+    expect(() => loadModelConfiguration({ ...base, modelMaxTokens: 0 })).toThrow('modelMaxTokens')
+    expect(() => loadModelConfiguration({ ...base, modelContextWindow: 1.5 })).toThrow('modelContextWindow')
+    expect(() => loadModelConfiguration({ ...base, modelReasoning: 'yes' })).toThrow('modelReasoning')
   })
 })

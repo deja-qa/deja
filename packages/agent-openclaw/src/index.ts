@@ -11,6 +11,22 @@ import { dirname, relative, resolve } from 'node:path'
 
 export type FixtureCredential = { label: string; value: string }
 
+/** The exploration model. Any provider with an OpenAI-compatible chat API and tool calls works. */
+export type ModelConfiguration = {
+  /** `provider/model`, for example `my-provider/my-model`. */
+  id: string
+  /** HTTPS base URL of the provider's OpenAI-compatible API. */
+  baseUrl: string
+  contextWindow: number
+  maxTokens: number
+  reasoning: boolean
+}
+
+/** Defaults match the setup the published results were measured with. */
+export const DEFAULT_MODEL_CONTEXT_WINDOW = 262_144
+export const DEFAULT_MODEL_MAX_TOKENS = 32_768
+export const DEFAULT_MODEL_REASONING = true
+
 export type ExploreConfiguration = {
   workspaceRoot: string
   appId: string
@@ -18,8 +34,7 @@ export type ExploreConfiguration = {
   buildPath: string
   device: string
   fixtureCredentials: FixtureCredential[]
-  openClawModel: string
-  openClawBaseUrl: string
+  model: ModelConfiguration
   explorationTimeoutSeconds: number
   verificationTimeoutMs: number
 }
@@ -139,12 +154,7 @@ export function loadExploreConfiguration(configPath: string): ExploreConfigurati
   if (typeof raw.device !== 'string' || !raw.device.trim()) {
     throw new Error('Explore config requires an explicit Android device')
   }
-  if (typeof raw.openClawModel !== 'string' || !raw.openClawModel.includes('/')) {
-    throw new Error('Explore config requires an explicit provider/model OpenClaw model')
-  }
-  if (typeof raw.openClawBaseUrl !== 'string' || !raw.openClawBaseUrl.startsWith('https://')) {
-    throw new Error('Explore config requires an explicit HTTPS OpenClaw provider base URL')
-  }
+  const model = loadModelConfiguration(raw)
   const explorationTimeoutSeconds = Number(raw.explorationTimeoutSeconds)
   const verificationTimeoutMs = Number(raw.verificationTimeoutMs)
   if (!Number.isInteger(explorationTimeoutSeconds) || explorationTimeoutSeconds <= 0) {
@@ -169,10 +179,52 @@ export function loadExploreConfiguration(configPath: string): ExploreConfigurati
     buildPath,
     device: raw.device,
     fixtureCredentials,
-    openClawModel: raw.openClawModel,
-    openClawBaseUrl: raw.openClawBaseUrl,
+    model,
     explorationTimeoutSeconds,
     verificationTimeoutMs,
+  }
+}
+
+/**
+ * Reads `model` and `modelBaseUrl`. The pre-rename `openClawModel` and `openClawBaseUrl` keys are
+ * still accepted; giving both spellings with different values is an error, not a silent pick.
+ */
+function aliased(raw: Record<string, unknown>, key: string, legacy: string) {
+  const current = raw[key]
+  const old = raw[legacy]
+  if (current !== undefined && old !== undefined && current !== old) {
+    throw new Error(`Explore config sets both ${key} and its old name ${legacy} to different values`)
+  }
+  return current ?? old
+}
+
+function optionalPositiveInteger(value: unknown, fallback: number, label: string) {
+  if (value === undefined) return fallback
+  if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) {
+    throw new Error(`${label} must be a positive integer`)
+  }
+  return value
+}
+
+export function loadModelConfiguration(raw: Record<string, unknown>): ModelConfiguration {
+  const id = aliased(raw, 'model', 'openClawModel')
+  const baseUrl = aliased(raw, 'modelBaseUrl', 'openClawBaseUrl')
+  if (typeof id !== 'string' || !/^[^/\s]+\/\S+$/.test(id)) {
+    throw new Error('Explore config requires model as an explicit provider/model')
+  }
+  if (typeof baseUrl !== 'string' || !baseUrl.startsWith('https://')) {
+    throw new Error('Explore config requires modelBaseUrl as an explicit HTTPS provider URL')
+  }
+  if (raw.modelReasoning !== undefined && typeof raw.modelReasoning !== 'boolean') {
+    throw new Error('modelReasoning must be a boolean')
+  }
+  return {
+    id,
+    baseUrl,
+    contextWindow: optionalPositiveInteger(
+      raw.modelContextWindow, DEFAULT_MODEL_CONTEXT_WINDOW, 'modelContextWindow'),
+    maxTokens: optionalPositiveInteger(raw.modelMaxTokens, DEFAULT_MODEL_MAX_TOKENS, 'modelMaxTokens'),
+    reasoning: raw.modelReasoning ?? DEFAULT_MODEL_REASONING,
   }
 }
 
@@ -206,22 +258,23 @@ export function validateCandidate(candidate: string, appId: string) {
 }
 
 export function openClawConfig(options: ColdExploreOptions) {
-  const [provider, ...modelParts] = options.configuration.openClawModel.split('/')
+  const { model } = options.configuration
+  const [provider, ...modelParts] = model.id.split('/')
   const modelId = modelParts.join('/')
   if (!provider || !modelId) throw new Error('OpenClaw model must be an explicit provider/model')
   return {
     models: {
       providers: {
         [provider]: {
-          baseUrl: options.configuration.openClawBaseUrl,
+          baseUrl: model.baseUrl,
           api: 'openai-completions',
           models: [{
             id: modelId,
             name: modelId,
-            reasoning: true,
+            reasoning: model.reasoning,
             input: ['text'],
-            contextWindow: 262_144,
-            maxTokens: 32_768,
+            contextWindow: model.contextWindow,
+            maxTokens: model.maxTokens,
             compat: { supportsTools: true },
           }],
         },
@@ -296,7 +349,7 @@ async function invokeOpenClaw(
     '--message-file', promptPath,
     '--cwd', resolve(options.attemptDirectory, 'workspace'),
     '--config', configPath,
-    '--model', options.configuration.openClawModel,
+    '--model', options.configuration.model.id,
     '--thinking', 'off',
     '--code-mode', 'direct',
     '--timeout', String(options.configuration.explorationTimeoutSeconds),
@@ -402,7 +455,7 @@ export async function runColdExploration(options: ColdExploreOptions, hooks: Col
     await atomicWrite(promptPath, explorerPrompt(options.goal, options.configuration))
     await atomicWrite(configPath, `${JSON.stringify(openClawConfig(options), null, 2)}\n`)
     activity(attempt, 'openclaw_started', {
-      model: options.configuration.openClawModel,
+      model: options.configuration.model.id,
       invocation: 'openclaw agent exec --json',
       allowedTools: ['maestro__*'],
     })
@@ -485,7 +538,7 @@ export async function runColdExploration(options: ColdExploreOptions, hooks: Col
     mcpCallBasis: mcpCalls === null ? 'unknown' : 'maestro-mcp-proxy tools/call requests',
     modelCalls,
     modelCallBasis: modelCalls === null ? 'unknown' : 'openclaw agent exec assistantTurns (completed round trips)',
-    model: envelope?.model ?? options.configuration.openClawModel,
+    model: envelope?.model ?? options.configuration.model.id,
     provider: envelope?.provider ?? null,
     explorerExitCode,
     attemptDirectory: relativePath(root, attempt),

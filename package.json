@@ -2,7 +2,7 @@
   "name": "deja",
   "version": "0.1.0",
   "private": true,
-  "description": "Déjà: verified Maestro QA walk caching, zero-model warm replay, and bounded selector repair",
+  "description": "Déjà: verified QA walk caching, zero-model warm replay, and bounded selector repair",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",

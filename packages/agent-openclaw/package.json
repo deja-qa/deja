@@ -2,7 +2,7 @@
   "name": "@deja-qa/explorer-openclaw",
   "version": "0.1.0",
   "private": true,
-  "description": "OpenClaw cold explorer (Kimi K3.1 Pro on Cerebras by default)",
+  "description": "OpenClaw cold explorer for any OpenAI-compatible model with tool calls",
   "license": "Apache-2.0",
   "type": "module",
   "exports": {

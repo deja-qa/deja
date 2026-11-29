@@ -57,7 +57,8 @@ workspaces.
 | --- | --- |
 | `workspaceRoot` | Canonical workspace boundary, relative to the config file. `.deja/` lives here. |
 | `appId`, `platform`, `buildPath`, `device` | App/platform identity, APK or static tree to fingerprint, and execution target. |
-| `openClawModel`, `openClawBaseUrl`, `explorationTimeoutSeconds` | Android cold-exploration model/provider and bound. |
+| `model`, `modelBaseUrl`, `explorationTimeoutSeconds` | Android cold-exploration model (`provider/model`, any OpenAI-compatible API with tool calls), its HTTPS base URL, and the time bound. The old names `openClawModel` and `openClawBaseUrl` are still accepted; setting both spellings to different values is an error. |
+| Optional `modelContextWindow`, `modelMaxTokens`, `modelReasoning` | Model limits passed to the explorer. Defaults: 262144, 32768, `true`. Lower them for smaller models. |
 | `verificationTimeoutMs`, `maestro.timeoutMs` | Independent verification and Maestro execution limits in milliseconds. |
 | `fixtureCredentials` | Explicit deterministic fixture values only; never real user credentials. Values are redacted from CLI output/reports. |
 | `maestro.executable`, `openClaw.executable`, `openClaw.mcpProxy` | Executable names and the workspace-local Android MCP proxy. |

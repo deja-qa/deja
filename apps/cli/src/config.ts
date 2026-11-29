@@ -16,7 +16,7 @@ export class CliConfigurationError extends Error {
 }
 
 export type WebExploreConfiguration = Omit<ExploreConfiguration,
-  'platform' | 'openClawModel' | 'openClawBaseUrl'
+  'platform' | 'model'
 > & {
   platform: 'web'
   adapter: string
@@ -26,7 +26,7 @@ export type WebExploreConfiguration = Omit<ExploreConfiguration,
 }
 
 export type IosExploreConfiguration = Omit<ExploreConfiguration,
-  'platform' | 'openClawModel' | 'openClawBaseUrl'
+  'platform' | 'model'
 > & {
   platform: 'ios'
   adapter: string

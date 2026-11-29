@@ -40,7 +40,7 @@ const envelope = {
   ok: true,
   status: 'ok',
   final: process.env.DEJA_FAKE_OPENCLAW_FENCED === '1' ? `\`\`\`yaml\n${final}\`\`\`` : final,
-  model: 'fixture-kimi',
+  model: 'fixture-model',
   provider: 'fixture',
   sessionId: 'fixture-session',
 }
