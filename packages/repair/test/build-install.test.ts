@@ -1,12 +1,12 @@
 import { describe, expect, test } from 'bun:test'
 import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile, realpath } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { runCheckoutBuildAndInstall } from '../src/build.ts'
 
 async function fixture(gradleExitCode: number) {
-  const temporary = await mkdtemp(join(tmpdir(), 'deja-build-install-'))
+  const temporary = await realpath(await mkdtemp(join(tmpdir(), 'deja-build-install-')))
   const gradle = join(temporary, 'fake-gradlew')
   const adb = join(temporary, 'fake-adb')
   const installMarker = join(temporary, 'install-args.txt')

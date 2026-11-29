@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { createHash } from 'node:crypto'
 import {
-  mkdir, mkdtemp, readFile, readdir, rm, symlink, unlink, writeFile,
+  mkdir, mkdtemp, readFile, readdir, rm, symlink, unlink, writeFile, realpath,
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -105,7 +105,7 @@ const silentReporter: RunReporter = {
 }
 
 export async function runWalk018Verification() {
-  const temporary = await mkdtemp(join(tmpdir(), 'walk018-composition-'))
+  const temporary = await realpath(await mkdtemp(join(tmpdir(), 'walk018-composition-')))
   const workspaceRoot = join(temporary, 'workspace')
   const priorEnvironment = process.env.DEJA_COMPOSITION_FAIL
   try {
