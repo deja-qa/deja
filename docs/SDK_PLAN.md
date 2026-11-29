@@ -2,6 +2,10 @@
 
 Status: proposal. Nothing in this document is built yet unless it says "today".
 
+> **Prototype note:** this proposal was written for the retired TypeScript prototype. Its references to OpenClaw, Kimi, `packages/`
+> and Bun describe that prototype. The Rust CLI does not use OpenClaw and is not tied to any
+> model; see [Models](REFERENCE.md#models).
+
 ## Goal
 
 Today Déjà is a Bun monorepo with one product surface: the `deja` CLI in `apps/cli`.

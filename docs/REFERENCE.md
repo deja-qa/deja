@@ -82,12 +82,12 @@ workspaces.
 | --- | --- |
 | `workspaceRoot` | Canonical workspace boundary, relative to the config file. `.deja/` lives here. |
 | `appId`, `platform`, `buildPath`, `device` | App/platform identity, APK or static tree to fingerprint, and execution target. |
-| `openClawModel`, `openClawBaseUrl`, `explorationTimeoutSeconds` | Android cold-exploration model/provider and bound. |
+| `openClawModel`, `openClawBaseUrl`, `explorationTimeoutSeconds` | Retired with the TypeScript prototype. The Rust CLI ignores them. No exploration backend ships yet, so there is no model setting; see [Models](#models). |
 | `verificationTimeoutMs`, `maestro.timeoutMs` | Independent verification and Maestro execution limits in milliseconds. |
 | `fixtureCredentials` | Explicit deterministic fixture values only; never real user credentials. Values are redacted from CLI output/reports. |
 | Optional `maestro.executable` | No longer supported: Déjà runs flows natively (see [Engine](#engine)). Setting it is an error. |
 | Optional `maestro.allowUntested` | `true` runs an override outside the tested Maestro range with a warning instead of refusing. Default `false`. |
-| `openClaw.executable`, `openClaw.mcpProxy` | Executable name and the workspace-local Android MCP proxy. |
+| `openClaw` section | No longer supported: Déjà does not use OpenClaw. Setting it is an error. |
 | `repair.sourceRoots`, `repair.permittedFileTypes`, `repair.affectedFiles`, `repair.timeBudgetMs` | Closed Android repair allowlist and one shared deadline. No repair block is permitted for Web. |
 | Optional `crashReportGraceMs` | iOS only. Integer milliseconds, default `10000`, `0` turns it off, maximum `120000`. How long Déjà waits for a crash report after a failed attempt it labels `selector`, `navigation` or `unknown`, before the next attempt starts. See [Rerun a failed walk](#rerun-a-failed-walk-flaky-and-crash-results). |
 | Optional `junit` | Path for Maestro's JUnit report, relative to the config file. Same as `--junit`; the flag wins. Off when neither is set. |
@@ -99,8 +99,7 @@ workspaces.
 | Optional `mcp.explore` | DEJA-9. `true` registers the `deja_explore` tool in `deja mcp`. Default `false`: the server is replay only. See [MCP server](#mcp-server). |
 | Optional `flowsDir` | With `manifest` only. A relative folder inside `workspaceRoot`, outside `.deja/` (default `".maestro/flows/deja"`). Where cold exploration and `deja migrate` write a flow as your own file. |
 
-When a corresponding JSON executable/timeout field is omitted, `DEJA_OPENCLAW` and
-`DEJA_TIMEOUT_MS` supply defaults. `DEJA_MAESTRO` is rejected (see [Engine](#engine)). `ANDROID_HOME`/
+When no timeout field is set, `DEJA_TIMEOUT_MS` supplies the default. `DEJA_MAESTRO` is rejected (see [Engine](#engine)). `ANDROID_HOME`/
 `ANDROID_SDK_ROOT` and `JAVA_HOME` come from the environment and are not serialized into reports.
 By default a missing `tapOn`, `longPressOn` or `doubleTapOn` target waits the full step timeout, like Maestro (DEJA-88).
 `DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS` (`0` to `30000`) lets a static screen end that wait early after the given time. `swipe` origins keep failing fast.
@@ -710,23 +709,20 @@ ignored directory, then run verified cold exploration. Never delete curated file
 `spikes/*/evidence/` as part of cleanup. Only reviewed, secret-free reports, logs, flows, and diffs
 belong in committed evidence.
 
-## Bring your own model
+## Models
 
-Only cold exploration uses a model. Remember, replay and repair work without OpenClaw or any model,
-and replay never needs a provider key. Cold exploration runs through OpenClaw, so any model with an
-OpenAI-compatible chat API and tool calls can be configured in `deja.config.json`:
+Only cold exploration uses a model. `remember`, `run`, `gate` and repair never call a model, and
+replay never needs a provider key.
 
-```json
-{
-  "openClawModel": "cerebras/moonshotai-kimi-k3.1-pro-trial",
-  "openClawBaseUrl": "https://api.cerebras.ai/v1"
-}
-```
+Cold exploration is being rebuilt in Rust (`deja-explore`, DEJA-71 to DEJA-72) and does not ship
+yet, so there is no model setting today. The design is not tied to one model, provider or agent
+framework: action choosers talk to any OpenAI-compatible chat API, and a scripted chooser needs no
+model at all. See [Exploration, AI testing and optimization](PATH_MEMORY_AND_EXPLORATION.md).
 
-`openClawModel` is `provider/model`, and `openClawBaseUrl` must be an `https://` URL. OpenClaw
-reads the provider key from its own settings, so Déjà never stores it. Changing the model only
-changes how a test is first learned. Only Kimi K3.1 Pro on Cerebras has been measured. Other models
-should work but are not tested yet.
+The retired TypeScript prototype explored through OpenClaw with Kimi K3.1 Pro on Cerebras, set by
+`openClawModel` and `openClawBaseUrl`. That was the hackathon setup, not a requirement. The Rust CLI
+ignores those two keys and rejects an `openClaw` section. The prototype's runs in
+`demo/live-evidence/` are still the only measured exploration results.
 
 ## Safety rules
 
@@ -760,12 +756,15 @@ take and two complete 58-second decode/evidence rehearsals. Regenerate with
 
 ## Tech stack
 
-- Bun and TypeScript
-- OpenClaw
-- Kimi K3.1 Pro on Cerebras (`moonshotai-kimi-k3.1-pro-trial`)
-- Maestro 2.12, installed by the host (Déjà does not install or manage it yet)
-- MCP SDK
-- React viewer (read-only, optional)
+- Rust 1.89+ (edition 2024), one standalone binary with no JVM, Node, Bun or Maestro install
+- A native `maestro/v1` interpreter (`deja-flow`)
+- iOS Simulator driver with an embedded Swift XCTest runner, an Android driver over `adb`, and a
+  Chromium driver over the Chrome DevTools Protocol
+- SQLite through `rusqlite` (bundled), `rustls` only
+- A local stdio MCP server (`deja mcp`)
+- No fixed model or provider (see [Models](#models))
+
+The retired TypeScript prototype used Bun, OpenClaw, Kimi K3.1 Pro on Cerebras and Maestro 2.12.
 
 Déjà was formerly called WalkCache.
 

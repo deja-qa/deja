@@ -1,5 +1,9 @@
 # Déjà architecture
 
+> **Prototype note:** sections that name OpenClaw, Kimi, `packages/` or Bun describe the retired
+> TypeScript prototype. The Rust CLI does not use OpenClaw and is not tied to any model; see
+> [Models](REFERENCE.md#models).
+
 This document describes the implementation in this repository, not a proposed general framework.
 The CLI and local fixture adapters are the product surface; the preserved spikes and curated evidence
 are not imported by core orchestration.
