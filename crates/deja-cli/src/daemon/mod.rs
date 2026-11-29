@@ -45,11 +45,13 @@ pub const ALLOWED_WEB_HEADFUL_ENV_KEYS: &[&str] = &[
 
 /// Safe environment variable allowlist inherited when auto-starting or spawning the background
 /// daemon process (`deja daemon start --foreground`). Deliberately excludes `TMPDIR` (the daemon
-/// uses its own stable `<daemon_dir>/tmp`), `DEJA_NO_DAEMON`, model API keys, and fixture secrets.
+/// uses its own per-start directory under `<daemon_dir>/tmp`), `DEJA_NO_DAEMON`, model API keys,
+/// and fixture secrets. Also excludes `DEVELOPER_DIR`: each lease supplies its own (or none), and
+/// `simctl`/`xcodebuild` would otherwise inherit the starter's Xcode for later callers that rely on
+/// the system-selected one.
 #[cfg(unix)]
 pub const ALLOWED_DAEMON_SPAWN_ENV_KEYS: &[&str] = &[
     "PATH",
-    "DEVELOPER_DIR",
     "DEJA_HOME",
     "DEJA_DAEMON_DIR",
     "DEJA_LOG",
@@ -115,6 +117,14 @@ pub fn filter_driver_env_for_context(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_spawn_env_never_inherits_starter_developer_dir() {
+        assert!(!ALLOWED_DAEMON_SPAWN_ENV_KEYS.contains(&"DEVELOPER_DIR"));
+        // Each lease still forwards its own toolchain selection.
+        assert!(ALLOWED_DRIVER_ENV_KEYS.contains(&"DEVELOPER_DIR"));
+    }
 
     #[test]
     fn no_daemon_env_recognizes_truthy_values_only() {

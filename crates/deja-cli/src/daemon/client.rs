@@ -20,7 +20,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::daemon::paths::{
-    DaemonMetadata, DaemonPathError, DaemonPaths, connect_verified, ensure_daemon_dir_secure,
+    DaemonMetadata, DaemonPathError, DaemonPaths, cleanup_daemon_instance_tmp_dir,
+    connect_verified, create_daemon_instance_tmp_dir, ensure_daemon_dir_secure,
     ensure_daemon_tmp_dir_secure, probe_daemon_lock_held,
 };
 use crate::daemon::pool::compute_session_key;
@@ -601,7 +602,7 @@ impl PlatformDriver for DaemonDriver {
         cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, ()> {
         let app_id = app_id.to_string();
-        let opts = opts.clone();
+        let opts = launch_options_for_wire(self.platform, opts);
         Box::pin(async move {
             let val = self
                 .client
@@ -1054,7 +1055,7 @@ pub async fn ensure_background_daemon_started_with_exe(
     // Validate directory security and create stable `<daemon_dir>/tmp` (`0o700`) so the daemon
     // never inherits a short-lived caller's ephemeral `TMPDIR`.
     ensure_daemon_dir_secure(&paths.dir)?;
-    let daemon_tmp_dir = ensure_daemon_tmp_dir_secure(paths)?;
+    ensure_daemon_tmp_dir_secure(paths)?;
 
     // Fast path: already running.
     match DaemonClient::connect(paths).await {
@@ -1075,6 +1076,15 @@ pub async fn ensure_background_daemon_started_with_exe(
         Err(_) => {}
     }
 
+    // A fresh per-start `TMPDIR` that the daemon removes on shutdown. If our child never becomes
+    // the daemon, the guard removes it once that child has exited.
+    let daemon_tmp_dir = create_daemon_instance_tmp_dir(paths)?;
+    let mut tmp_guard = InstanceTmpGuard {
+        paths,
+        dir: daemon_tmp_dir.clone(),
+        keep: false,
+        child_exited: false,
+    };
     let spawn_child = || -> Result<tokio::process::Child, DaemonPathError> {
         let mut cmd = tokio::process::Command::new(exe);
         cmd.args([
@@ -1124,6 +1134,10 @@ pub async fn ensure_background_daemon_started_with_exe(
                 if let Ok((version, pid)) = client.ping(cancel).await {
                     let meta = client.metadata().clone();
                     let already_running = spawned_pid.is_some_and(|sp| sp != pid);
+                    // Our child became the daemon and owns the directory; otherwise another
+                    // daemon serves and our child exits on the held lock without using it.
+                    tmp_guard.keep = !already_running;
+                    tmp_guard.child_exited = already_running;
                     return Ok(StartedDaemonInfo {
                         started: !already_running,
                         already_running,
@@ -1142,6 +1156,7 @@ pub async fn ensure_background_daemon_started_with_exe(
             && let Ok(Some(status)) = child.try_wait()
         {
             child_exit_status = Some(status);
+            tmp_guard.child_exited = true;
         }
 
         // If our child exited early, ONLY abort early when `daemon.lock` is ALSO unlocked.
@@ -1174,6 +1189,7 @@ pub async fn ensure_background_daemon_started_with_exe(
                         respawns += 1;
                         lock_held_after_child_exit = false;
                         child_exit_status = None;
+                        tmp_guard.child_exited = false;
                         child = spawn_child()?;
                         spawned_pid = child.id();
                         continue;
@@ -1207,6 +1223,35 @@ pub async fn ensure_background_daemon_started_with_exe(
             paths.socket.display()
         ),
     )))
+}
+
+/// Launch options to send to the daemon. The Web driver ignores `LaunchOptions.env`, which
+/// `FlowExecutor` fills with the flow environment (possibly fixture credentials or tokens), so it
+/// is dropped for Web rather than carried into the persistent daemon. iOS keeps it: it becomes the
+/// app's launch environment.
+fn launch_options_for_wire(platform: &str, opts: &LaunchOptions) -> LaunchOptions {
+    let mut opts = opts.clone();
+    if platform == "web" {
+        opts.env.clear();
+    }
+    opts
+}
+
+/// Removes a starter's per-start daemon `TMPDIR` when its child exited without becoming the
+/// daemon. A child that may still be starting (for example after a startup timeout) keeps it.
+struct InstanceTmpGuard<'a> {
+    paths: &'a DaemonPaths,
+    dir: PathBuf,
+    keep: bool,
+    child_exited: bool,
+}
+
+impl Drop for InstanceTmpGuard<'_> {
+    fn drop(&mut self) {
+        if !self.keep && self.child_exited {
+            cleanup_daemon_instance_tmp_dir(self.paths, &self.dir);
+        }
+    }
 }
 
 /// [`DriverFactory`] wrapper that leases warm drivers from the persistent Unix-socket daemon while
@@ -1405,6 +1450,21 @@ impl DriverFactory for DaemonDriverFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_launch_env_is_dropped_but_ios_launch_env_is_kept() {
+        let mut opts = LaunchOptions::default();
+        opts.env
+            .insert("FIXTURE_TOKEN".to_string(), "secret-token".to_string());
+        assert!(launch_options_for_wire("web", &opts).env.is_empty());
+        assert_eq!(
+            launch_options_for_wire("ios", &opts)
+                .env
+                .get("FIXTURE_TOKEN")
+                .map(String::as_str),
+            Some("secret-token")
+        );
+    }
 
     fn dummy_meta() -> DaemonMetadata {
         DaemonMetadata {

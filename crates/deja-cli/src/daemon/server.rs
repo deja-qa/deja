@@ -18,7 +18,7 @@ use tracing::{debug, warn};
 
 use crate::daemon::paths::{
     DaemonLock, DaemonMetadata, DaemonPathError, DaemonPaths, acquire_daemon_lock,
-    bind_daemon_socket, cleanup_daemon_tmp_dir, current_proc_start_time, current_uid,
+    bind_daemon_socket, cleanup_daemon_instance_tmp_dir, current_proc_start_time, current_uid,
     ensure_daemon_tmp_dir_secure, remove_if_not_symlink, write_daemon_metadata,
 };
 use crate::daemon::pool::{DriverPool, LeaseGuard};
@@ -260,8 +260,9 @@ impl DaemonServer {
         // 4. Concurrently shut down ALL pooled drivers (bounded 10s each).
         let stopped_sessions = pool.shutdown_all_drivers().await;
 
-        // 4b. Clean up the daemon-owned temporary directory once all pooled drivers have exited.
-        cleanup_daemon_tmp_dir(&paths);
+        // 4b. Once all pooled drivers have exited, remove this daemon's own per-start `TMPDIR`
+        // (created fresh by the starter). Directories it did not create are never removed.
+        cleanup_daemon_instance_tmp_dir(&paths, &std::env::temp_dir());
 
         // 5. Notify any `Shutdown` RPC clients so they receive `ShutdownAck { stoppedSessions }`.
         for waiter in shutdown_ack_waiters {

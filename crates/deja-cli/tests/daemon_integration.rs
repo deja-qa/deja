@@ -1368,10 +1368,8 @@ async fn idle_ttl_does_not_expire_while_leased_then_shuts_down_all_drivers_after
         !paths.metadata.exists(),
         "daemon.json must be removed on idle exit"
     );
-    assert!(
-        !probe_daemon_lock_held(&paths).unwrap(),
-        "daemon.lock must be unlocked on idle exit"
-    );
+    // daemon.lock must be unlocked on idle exit (bounded poll; see `assert_lock_released`).
+    assert_lock_released(&paths).await;
 }
 
 // ===========================================================================
@@ -2452,4 +2450,45 @@ async fn regression_r2_f5_daemon_binds_when_published_socket_path_is_at_the_limi
     client.ping(&CancellationToken::new()).await.unwrap();
     cancel.cancel();
     srv.await.unwrap();
+}
+
+#[test]
+fn regression_r3_f1_daemon_stop_never_deletes_preexisting_tmp_contents() {
+    // A private daemon directory may already contain a `tmp/` subdirectory with the user's files.
+    // Start/stop must only remove the per-start instance directory the starter created.
+    let dir = ShortDaemonDir::new("r3-tmp");
+    let tmp = dir.path().join("tmp");
+    fs::create_dir_all(&tmp).unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700)).unwrap();
+    let keep = tmp.join("preexisting.txt");
+    fs::write(&keep, b"user data").unwrap();
+
+    let start = deja_bin_with_daemon(dir.path())
+        .args(["daemon", "start"])
+        .output()
+        .unwrap();
+    assert!(start.status.success(), "start failed: {start:?}");
+    let instance_dirs: Vec<_> = fs::read_dir(&tmp)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("inst-"))
+        .collect();
+    assert_eq!(
+        instance_dirs.len(),
+        1,
+        "one fresh per-start TMPDIR expected"
+    );
+
+    let stop = deja_bin_with_daemon(dir.path())
+        .args(["daemon", "stop"])
+        .output()
+        .unwrap();
+    assert!(stop.status.success(), "stop failed: {stop:?}");
+
+    assert_eq!(fs::read(&keep).unwrap(), b"user data");
+    assert!(
+        !instance_dirs[0].path().exists(),
+        "the daemon's own instance TMPDIR must be removed on stop"
+    );
 }

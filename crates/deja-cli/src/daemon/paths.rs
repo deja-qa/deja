@@ -434,14 +434,58 @@ mod unix_impl {
         Ok(paths.tmp_dir.clone())
     }
 
-    /// Remove `<daemon_dir>/tmp` cleanly on daemon shutdown / idle exit if it is a real directory
-    /// (never following symlinks).
-    pub fn cleanup_daemon_tmp_dir(paths: &DaemonPaths) {
-        if let Ok(lmeta) = fs::symlink_metadata(&paths.tmp_dir)
-            && !lmeta.file_type().is_symlink()
-            && lmeta.file_type().is_dir()
+    /// Prefix of a per-start daemon temporary directory inside `<daemon_dir>/tmp`.
+    pub const DAEMON_INSTANCE_TMP_PREFIX: &str = "inst-";
+    /// Marker file proving a directory was freshly created by [`create_daemon_instance_tmp_dir`].
+    pub const DAEMON_INSTANCE_TMP_MARKER: &str = ".deja-daemon-instance";
+
+    /// Create a fresh, uniquely named `0o700` directory `<daemon_dir>/tmp/inst-<pid>-<nanos>` with
+    /// a marker file, for use as one daemon's `TMPDIR`.
+    ///
+    /// `create_dir` fails if the name already exists, so the directory never holds files that
+    /// predate this start. Only directories created here are ever removed recursively by
+    /// [`cleanup_daemon_instance_tmp_dir`].
+    pub fn create_daemon_instance_tmp_dir(paths: &DaemonPaths) -> Result<PathBuf, DaemonPathError> {
+        ensure_daemon_tmp_dir_secure(paths)?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = paths.tmp_dir.join(format!(
+            "{DAEMON_INSTANCE_TMP_PREFIX}{}-{nanos:x}",
+            std::process::id()
+        ));
+        DirBuilder::new().mode(0o700).create(&dir)?;
+        let marker = dir.join(DAEMON_INSTANCE_TMP_MARKER);
+        if let Err(err) = write_atomic_nofollow_excl_with_mode(&marker, b"", Some(0o600)) {
+            let _ = fs::remove_dir(&dir);
+            return Err(DaemonPathError::Io(err));
+        }
+        Ok(dir)
+    }
+
+    /// Remove `instance_dir` only when it is a real (non-symlink) directory directly inside
+    /// `<daemon_dir>/tmp`, named with [`DAEMON_INSTANCE_TMP_PREFIX`], and holding the
+    /// [`DAEMON_INSTANCE_TMP_MARKER`] regular file. Then remove `<daemon_dir>/tmp` itself only if it
+    /// is empty. Anything else is left untouched, so pre-existing files are never deleted.
+    pub fn cleanup_daemon_instance_tmp_dir(paths: &DaemonPaths, instance_dir: &Path) {
+        let is_instance = instance_dir.parent() == Some(paths.tmp_dir.as_path())
+            && instance_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(DAEMON_INSTANCE_TMP_PREFIX))
+            && fs::symlink_metadata(instance_dir)
+                .is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
+            && fs::symlink_metadata(instance_dir.join(DAEMON_INSTANCE_TMP_MARKER))
+                .is_ok_and(|m| m.file_type().is_file());
+        if is_instance {
+            let _ = fs::remove_dir_all(instance_dir);
+        }
+        if fs::symlink_metadata(&paths.tmp_dir)
+            .is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
         {
-            let _ = fs::remove_dir_all(&paths.tmp_dir);
+            // Non-recursive: succeeds only when nothing else lives there.
+            let _ = fs::remove_dir(&paths.tmp_dir);
         }
     }
 

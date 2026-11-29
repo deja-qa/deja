@@ -132,9 +132,10 @@ pub fn absolutize_chrome_env_paths_with_cwd(env: &mut BTreeMap<String, String>, 
     }
 }
 
-/// Resolve relative (and empty, which POSIX lookup treats as `.`) `PATH` entries against the
-/// caller's `cwd`. The shared daemon searches `PATH` from its own working directory, so a relative
-/// entry would otherwise find a different executable than the caller's runtime probe did.
+/// Resolve relative `PATH` entries against the caller's `cwd` and drop empty entries. The shared
+/// daemon searches `PATH` from its own working directory, so a relative entry would otherwise find
+/// a different executable than the caller's runtime probe did. Empty entries are dropped rather
+/// than mapped to `cwd` because Déjà's executable discovery skips them on the caller side.
 pub fn absolutize_path_env_with_cwd(env: &mut BTreeMap<String, String>, cwd: &Path) {
     let Some(val) = env.get_mut("PATH") else {
         return;
@@ -144,11 +145,10 @@ pub fn absolutize_path_env_with_cwd(env: &mut BTreeMap<String, String>, cwd: &Pa
     }
     let resolved: Vec<String> = val
         .split(':')
+        .filter(|entry| !entry.is_empty())
         .map(|entry| {
             let p = Path::new(entry);
-            if entry.is_empty() {
-                cwd.to_string_lossy().into_owned()
-            } else if p.is_absolute() {
+            if p.is_absolute() {
                 entry.to_string()
             } else {
                 lexical_normalize(&cwd.join(p))
@@ -857,15 +857,15 @@ mod tests {
     }
 
     #[test]
-    fn relative_and_empty_path_entries_resolve_against_caller_cwd() {
+    fn relative_path_entries_resolve_against_caller_cwd_and_empty_entries_drop() {
         let mut env = BTreeMap::from([(
             "PATH".to_string(),
-            "bin:/usr/bin::./tools/../node_modules/.bin".to_string(),
+            ":bin:/usr/bin::./tools/../node_modules/.bin:".to_string(),
         )]);
         absolutize_path_env_with_cwd(&mut env, Path::new("/wt/caller-b"));
         assert_eq!(
             env.get("PATH").map(String::as_str),
-            Some("/wt/caller-b/bin:/usr/bin:/wt/caller-b:/wt/caller-b/node_modules/.bin")
+            Some("/wt/caller-b/bin:/usr/bin:/wt/caller-b/node_modules/.bin")
         );
     }
 
