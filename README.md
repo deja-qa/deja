@@ -78,12 +78,57 @@ Warm replay removes model calls. Maestro itself still takes time to run.
 
 ## Quick start
 
-This Android path needs no model credentials. It assumes a running API 34 emulator, Bun 1.4 or newer, OpenJDK 21, `adb`, and Maestro 2.12.0 on `PATH`.
+Déjà is not on npm yet, so you run the CLI from a clone. You need Bun 1.4 or newer, `adb`, Maestro 2.12.0 on `PATH`, and a running Android emulator with your app's debug APK built.
+
+**1. Install the CLI.**
 
 ```sh
 git clone https://github.com/seankim-android/deja.git
-cd deja
-bun install
+cd deja && bun install
+alias deja="bun $PWD/apps/cli/deja.ts"
+```
+
+**2. Add `deja.config.json` to your app's root.**
+
+```json
+{
+  "workspaceRoot": ".",
+  "appId": "com.example.myapp",
+  "platform": "android",
+  "buildPath": "app/build/outputs/apk/debug/app-debug.apk",
+  "device": "emulator-5554",
+  "openClawModel": "cerebras/moonshotai-kimi-k3.1-pro-trial",
+  "openClawBaseUrl": "https://api.cerebras.ai/v1",
+  "explorationTimeoutSeconds": 900,
+  "verificationTimeoutMs": 120000,
+  "fixtureCredentials": []
+}
+```
+
+Set `appId`, `buildPath` and `device` to match your app. Déjà fingerprints the APK at `buildPath`, so a new build is a new cache key. Put test-only logins in `fixtureCredentials` as `{ "label": "...", "value": "..." }`. Déjà hides these values in its output. Never put real user credentials there.
+
+**3. Save your first test.** From your app's root, give Déjà a Maestro flow you wrote. It runs the flow and saves it only if every step passes.
+
+```sh
+deja remember login --flow flows/login.yaml
+```
+
+To let a model write the flow instead, set up OpenClaw with your provider key. Then copy [`scripts/maestro-mcp-proxy.ts`](spikes/001-android-deja/scripts/maestro-mcp-proxy.ts) into your app's `scripts/` folder and run `deja explore login`.
+
+**4. Replay it.** Expect `Cache status: hit` and `Model calls: 0`.
+
+```sh
+deja run login
+deja list
+```
+
+Saved tests live in `.deja/` in your app's root. All config fields are in [docs/REFERENCE.md](docs/REFERENCE.md#configuration).
+
+### Try the demo app
+
+The repo ships a small Android checkout app with a reviewed flow. This path needs no model credentials. It also needs OpenJDK 21 and an API 34 emulator.
+
+```sh
 cd spikes/001-android-deja
 . ./scripts/env.sh
 
@@ -138,8 +183,6 @@ We do not claim a speedup. See [docs/REFERENCE.md](docs/REFERENCE.md) for the fu
 - Publish the packages to npm so other projects can install Déjà as a library.
 - Add a GitHub Action for CI replay and an MCP server so agents can call `run`.
 - Later: cold exploration on iOS and Web, more repair policies, and a hosted cache.
-
-The full plan is in [docs/SDK_PLAN.md](docs/SDK_PLAN.md).
 
 ## License
 

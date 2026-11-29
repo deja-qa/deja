@@ -13,10 +13,9 @@ Long reference material moved from the README.
 Shared Maestro YAML does not establish cross-platform support. See the
 [Android evidence](../spikes/001-android-deja/README.md),
 [Chromium fixture and command boundary](../spikes/002-web-deja/README.md),
-[native iOS fixture and command boundary](../spikes/003-ios-deja/README.md), and
-[WALK-010](../tickets/WALK-010-verified-web-proof.md)/[WALK-011](../tickets/WALK-011-verified-ios-proof.md)
-for the evidence behind this matrix. The post-WALK-011 Android compatibility attempt was blocked
-before boot by insufficient emulator disk space; its exact limit is linked from WALK-011.
+and [native iOS fixture and command boundary](../spikes/003-ios-deja/README.md) for the evidence
+behind this matrix. The post-WALK-011 Android compatibility attempt was blocked before boot by
+insufficient emulator disk space; see `spikes/003-ios-deja/evidence/walk011-android-compatibility.txt`.
 
 **No measured wall-clock speedup is claimed for the current CLI.** Warm replay eliminates model
 calls; it does not make Maestro itself instant. Historical WALK-005 spike samples measured complete
@@ -179,7 +178,7 @@ bun install
 bun run lint                  # Oxlint
 bun test --timeout=10000      # deterministic unit/component/integration suite
 bun run build                 # TypeScript project build + optional viewer production bundle
-bun run dev -- --host 127.0.0.1 --port 4173
+bun run dev                   # optional viewer (apps/viewer), reads .deja/ in the repo root
 bun scripts/validate-release-artifacts.ts  # run in a committed, clean tree
 ```
 
@@ -188,8 +187,7 @@ clean-checkout commands and artifact scans, and why real Android/Chromium flows 
 evident local integration gates. CI makes no device, model, or iOS claim.
 
 The Vite app is an **optional read-only local viewer**, not the Déjà runtime. It cannot start
-runs or repair and is unnecessary for headless use. See [viewer/README.md](../viewer/README.md).
-The package scripts also include `preview` for the built viewer.
+runs or repair and is unnecessary for headless use. See [apps/viewer/README.md](../apps/viewer/README.md).
 
 ## Repository guide and evidence workflow
 
@@ -202,14 +200,10 @@ The package scripts also include `preview` for the built viewer.
 - [`spikes/001-android-deja/`](../spikes/001-android-deja/README.md) — preserved Android fixture/evidence.
 - [`spikes/002-web-deja/`](../spikes/002-web-deja/README.md) — bounded Chromium fixture/evidence.
 - [`spikes/003-ios-deja/`](../spikes/003-ios-deja/README.md) — bounded native iOS simulator fixture/evidence.
-- [`TODO.md`](../TODO.md) and [`tickets/README.md`](../tickets/README.md) — repo-local backlog, status, and dependencies.
-- [`docs/PROJECT_PLAN.md`](PROJECT_PLAN.md) — historical hackathon scope and plan; current verified behavior is defined by ticket evidence, not aspirations.
+- [`apps/viewer/README.md`](../apps/viewer/README.md) — optional read-only local report viewer.
 
-Déjà uses repo-local `WALK-` tickets, not Linear objects. A ticket becomes `done` only when
-all acceptance criteria link reproducible commands and secret-free evidence; its ticket checklist,
-evidence links, and `TODO.md` state change together. Record exact commands and measured values, use
-`unknown` when instrumentation is unavailable, and preserve prior evidence. Completing a repository
-ticket does not authorize social posts, external submission, or other publication.
+`WALK-` IDs in evidence file names are the original hackathon work items. Record exact commands and
+measured values, use `unknown` when instrumentation is unavailable, and preserve prior evidence.
 
 Licensed under [Apache-2.0](../LICENSE).
 

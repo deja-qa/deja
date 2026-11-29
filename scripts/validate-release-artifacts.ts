@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { access, readFile } from 'node:fs/promises'
 import { spawnSync } from 'node:child_process'
-import { dirname, resolve } from 'node:path'
+import { basename, dirname, resolve } from 'node:path'
 
 function git(args: string[]) {
   const result = spawnSync('git', args, { encoding: 'utf8' })
@@ -60,7 +60,7 @@ for (const path of files) {
     }
   }
   // TypeScript tsconfig files are JSONC (comments/trailing commas) and are validated by bun run build.
-  if (path.endsWith('.json') && !path.startsWith('tsconfig')) {
+  if (path.endsWith('.json') && !basename(path).startsWith('tsconfig')) {
     JSON.parse(contents)
     jsonFiles += 1
   }

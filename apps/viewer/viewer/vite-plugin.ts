@@ -21,7 +21,7 @@ function middleware(workspaceRoot: string) {
 }
 
 /** Vite is the optional viewer host only. No CLI or lifecycle module depends on this plugin. */
-export function dejaViewer(workspaceRoot = process.cwd()): Plugin {
+export function dejaViewer(workspaceRoot = process.env.DEJA_WORKSPACE ?? process.cwd()): Plugin {
   return {
     name: 'deja-local-run-viewer',
     configureServer(server) {
