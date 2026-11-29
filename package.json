@@ -35,7 +35,7 @@
     "deja": "apps/cli/deja.ts"
   },
   "scripts": {
-    "dev": "DEJA_WORKSPACE=$PWD bun run --cwd apps/viewer dev",
+    "dev": "DEJA_WORKSPACE=${DEJA_WORKSPACE:-$PWD} bun run --cwd apps/viewer dev",
     "build": "tsc -b && bun run --cwd apps/viewer build",
     "lint": "oxlint",
     "deja": "bun apps/cli/deja.ts"

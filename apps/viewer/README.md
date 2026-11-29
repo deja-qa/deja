@@ -10,7 +10,7 @@ bun run dev
 
 Open `http://127.0.0.1:4173/`. The fixture gallery links `?fixture=cold`, `warm`, `repair`, and
 `regression` use deterministic fixture data only and do not read workspace files. Workspace reports
-come from `.deja/reports/` under `DEJA_WORKSPACE`. The root `dev` script sets it to the repository
+come from `.deja/reports/` under `DEJA_WORKSPACE`. The root `dev` script defaults it to the repository
 root. Set it yourself to view another workspace, for example
 `DEJA_WORKSPACE=$PWD/spikes/001-android-deja bun run dev`.
 

@@ -112,7 +112,15 @@ alias deja="bun $PWD/apps/cli/deja.ts"
 }
 ```
 
-Set `appId`, `buildPath` and `device` to match your app. Déjà fingerprints the APK at `buildPath`, so a new build is a new cache key. Put test-only logins in `fixtureCredentials` as `{ "label": "...", "value": "..." }`. Déjà hides these values in its output. Never put real user credentials there.
+Set `appId`, `buildPath` and `device` to match your app. Déjà fingerprints the APK at `buildPath`, so a new build is a new cache key. Déjà does not install the app, so install that same APK on the device yourself. Otherwise a test can pass against an older build and be saved under the new build's key:
+
+```sh
+adb -s emulator-5554 install -r -g app/build/outputs/apk/debug/app-debug.apk
+```
+
+Reinstall after every rebuild.
+
+Put test-only logins in `fixtureCredentials` as `{ "label": "...", "value": "..." }`. Déjà hides these values in its output. Never put real user credentials there.
 
 **3. Save your first test.** From your app's root, give Déjà a Maestro flow you wrote. It runs the flow and saves it only if every step passes.
 
