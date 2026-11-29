@@ -41,7 +41,7 @@ The native Rust CLI implements the commands below (`deja --help` lists them), ex
 | Command | Behavior |
 | --- | --- |
 | `explore <goal>` | **Prototype only; not in the native CLI yet (DEJA-71).** Force Android cold exploration; independently verify and persist only a passing candidate. Web and iOS return `exploration-rejected` with zero model calls. |
-| `run <goal> [--rerun-failed]` | Compute exact identity and check memory first. A hit replays YAML; a normal miss explores; eligible Android stale-build memory enters one bounded repair; iOS with `staleBuild: "replay-last-verified"` replays the last verified YAML instead. A failed hit is recorded and is not reusable. |
+| `run <goal> [--rerun-failed]` | Compute exact identity and check memory first. A hit replays YAML; a normal miss returns `exploration-rejected` and points to `deja remember` (the prototype explored on a miss; native exploration is DEJA-71); eligible Android stale-build memory enters one bounded repair; iOS with `staleBuild: "replay-last-verified"` replays the last verified YAML instead. A failed hit is recorded and is not reusable. |
 | `remember <goal> --flow <candidate.yaml>` | Independently execute reviewed YAML and persist only after a complete pass. A bad product assertion remains a failure. |
 | `migrate [--dry-run]` | With a manifest: move the old store's walks (memory schema 3) into your own files plus manifest entries. See [Consumer-owned flows](#consumer-owned-flows-and-the-walk-manifest). |
 | `manifest check [--untracked]` | With a manifest: static check that your flow files still match the manifest. No device, Maestro, store or write. See [Manifest check](#manifest-check-a-lint-for-your-pull-requests). |
@@ -96,7 +96,7 @@ workspaces.
 | iOS `adapter`, `.app` `buildPath`, simulator-UDID `device` | Exact native bundle-tree/adapter identity and explicit `--platform ios` execution on the dedicated simulator. No repair block is permitted. |
 | iOS-only optional `staleBuild` | WALK-021. Off by default (a stale build returns `repair-rejected`). `"replay-last-verified"` replays the latest verified walk's stored YAML on a new build fingerprint, after the store re-checks its checksum. A pass stores that same YAML for the new build, so the next run is an exact hit. That pass **replaces the old build's entry** (one entry per goal, app, platform, adapter and browser) and **restarts its validation and repair history** at one entry, so rolling back to the old build triggers another replay. Keeping history across builds is tracked as DEJA-12. The stored walk has `origin: "replayed-on-new-build"` (not `remember`), because only the automatic replay verified it on this build and no person reviewed it there. The store refuses the write, before storing anything, if the file's bytes differ from the replayed ones. A fail reports the real Maestro failure and stores nothing, so every later run on that build replays again (one Maestro run each); it never repairs or explores. Model calls are 0 either way, and the report's `replayedOnNewBuild` names the build the YAML was last verified on. No prior verified walk keeps `repair-rejected`. Any other value, or any other platform, is a configuration error, and core also refuses the policy when `identity.platform` is not `ios`. |
 | Optional `manifest` | DEJA-36. A relative `.json` path inside `workspaceRoot`, for example `"deja.walks.json"`. Turns on consumer-owned flows: see [Consumer-owned flows](#consumer-owned-flows-and-the-walk-manifest). Not allowed with `repair`. |
-| Optional `mcp.explore` | DEJA-9. `true` registers the `deja_explore` tool in `deja mcp`. Default `false`: the server is replay only. See [MCP server](#mcp-server). |
+| Optional `mcp.explore` | DEJA-9. Opts in to the `deja_explore` tool in `deja mcp`. Default `false`: the server is replay only. No exploration backend ships yet, so `deja_explore` is not advertised even when this is `true`. See [MCP server](#mcp-server). |
 | Optional `flowsDir` | With `manifest` only. A relative folder inside `workspaceRoot`, outside `.deja/` (default `".maestro/flows/deja"`). Where cold exploration and `deja migrate` write a flow as your own file. |
 
 When neither `timeoutMs` nor the legacy `maestro.timeoutMs` is set, `DEJA_TIMEOUT_MS` sets the flow
@@ -185,8 +185,8 @@ refused (exit 2). The CLI also refuses to write it if it would hold a `fixtureCr
   `.deja/manifest.lock` (all stores of one workspace share it), and re-checks the entry it read.
 - **New-build replay** (`staleBuild: "replay-last-verified"`) runs your file at its manifest sha and
   records the new build in history. It never changes the manifest.
-- **Explore writes into your tree.** A new goal (no manifest entry, no old walk) is explored cold,
-  as before. The verified flow is written as a **new** file under `flowsDir` (`<goal>.yaml`, or a
+- **Explore writes into your tree** (prototype behavior; native exploration is not shipped yet, see
+  [Models](#models)). A new goal (no manifest entry, no old walk) is explored cold. The verified flow is written as a **new** file under `flowsDir` (`<goal>.yaml`, or a
   `<goal>/` folder with its layout kept when it runs subflows), and a manifest entry is added.
   Nothing is ever overwritten: a different file at that path stops the save, a flow that holds a
   `fixtureCredentials` value is never written into your tree (the check reads the raw text in its
@@ -584,7 +584,7 @@ another workspace, device or store. Tool names use underscores because the Claud
 | `deja_run` | `goal` | The schema-1 `RunResult` plus `report` (the saved report's paths). Replay only. |
 | `deja_inspect` | `report?` (under `.deja/reports/`, default `latest.json`) | A saved, redacted `RunResult`. |
 | `deja_remember` | `goal`, `flow` (workspace-relative `.yaml` or `.yml`) | The `RunResult`. Saved only on a full pass. |
-| `deja_explore` | `goal` | The `RunResult`. Registered only with `"mcp": { "explore": true }` in the config. Spends model calls. |
+| `deja_explore` | `goal` | The `RunResult`. Advertised only when `"mcp": { "explore": true }` is set **and** an exploration backend is available. None ships yet, so it is not listed today. Spends model calls once it exists. |
 
 What the server will not do, whatever a tool call says:
 
