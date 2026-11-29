@@ -131,6 +131,7 @@ struct MockDriver {
     block_on_launch: Option<Arc<Notify>>,
     launch_started: Option<Arc<Notify>>,
     on_launch: Option<OnLaunchHook>,
+    daemon_backed: bool,
 }
 
 impl MockDriver {
@@ -146,7 +147,13 @@ impl MockDriver {
             block_on_launch: None,
             launch_started: None,
             on_launch: None,
+            daemon_backed: false,
         }
+    }
+
+    fn daemon_backed(mut self) -> Self {
+        self.daemon_backed = true;
+        self
     }
 
     fn with_blocking_launch(mut self, started: Arc<Notify>, unblock: Arc<Notify>) -> Self {
@@ -164,6 +171,10 @@ impl MockDriver {
 impl PlatformDriver for MockDriver {
     fn platform(&self) -> &'static str {
         "ios"
+    }
+
+    fn is_daemon_backed(&self) -> bool {
+        self.daemon_backed
     }
 
     fn capabilities(&self) -> &DriverCapabilities {
@@ -3641,4 +3652,120 @@ async fn regression_r3_f6_remember_requires_explicit_entry_flow_header() {
         "web flow with url: header should succeed: {w_ok}"
     );
     web_client.close_and_join().await;
+}
+
+#[tokio::test]
+async fn regression_deja78_daemon_lease_release_forces_reinstall_on_next_call() {
+    // A released daemon lease lets another client lease the same warm simulator and install a
+    // different build, so MCP must not trust its remembered fingerprint on the next tool call.
+    let ws = TempWs::new("d78-reinstall");
+    let build_file = ws.write_bytes("build/App.bin", b"binary-v1");
+    ws.write(
+        "flows/basic.yaml",
+        "appId: dev.deja.mcp.test\n---\n- launchApp\n- assertVisible: Home\n",
+    );
+    let tree = make_hierarchy(TEST_APP_ID, vec![make_node(0, "home", "Home")]);
+    let driver = MockDriver::new(vec![tree]).daemon_backed();
+    let factory = Arc::new(MockFactory::new(Some("ios-27.2"), driver));
+    let install_count = factory.install_count.clone();
+    let shutdown_count = factory.driver.shutdown_count.clone();
+
+    let mut client = McpTestClient::spawn(
+        default_config(&ws, Some(build_file)),
+        factory.clone(),
+        FramingMode::NewlineDelimited,
+        CancellationToken::new(),
+    );
+
+    let rem = client
+        .call_tool(
+            json!(1),
+            "deja_remember",
+            json!({"goal": "Open home", "flow": "flows/basic.yaml"}),
+        )
+        .await;
+    assert_eq!(rem["result"]["isError"], false, "remember failed: {rem}");
+    assert_eq!(install_count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        shutdown_count.load(Ordering::SeqCst),
+        1,
+        "daemon lease must be released after the tool call"
+    );
+
+    for (id, expected) in [(2, 2), (3, 3)] {
+        let run = client
+            .call_tool(json!(id), "deja_run", json!({"goal": "Open home"}))
+            .await;
+        assert_eq!(run["result"]["isError"], false, "run failed: {run}");
+        assert_eq!(
+            install_count.load(Ordering::SeqCst),
+            expected,
+            "each call after a released daemon lease must reinstall the build"
+        );
+    }
+
+    client.close_and_join().await;
+}
+
+#[tokio::test]
+async fn regression_r2_f2_cancelled_queued_request_does_not_wait_for_lock_holder() {
+    // A request cancelled while queued behind `exec_mutex` never acquired the lock, so it must
+    // answer immediately instead of re-taking the lock for lease cleanup after the holder finishes.
+    let ws = TempWs::new("r2-queued-cancel");
+    let build_file = ws.write_bytes("build/App.bin", b"v1");
+    let launch_started = Arc::new(Notify::new());
+    let unblock_launch = Arc::new(Notify::new());
+    let tree = make_hierarchy(TEST_APP_ID, vec![make_node(1, "ready", "Ready")]);
+    let driver = MockDriver::new(vec![tree])
+        .with_blocking_launch(launch_started.clone(), unblock_launch.clone());
+    let factory = Arc::new(MockFactory::new(Some("ios-27.2"), driver));
+    let mut client = McpTestClient::spawn(
+        default_config(&ws, Some(build_file)),
+        factory,
+        FramingMode::NewlineDelimited,
+        CancellationToken::new(),
+    );
+
+    // 1. Request 1 takes `exec_mutex` and blocks in launchApp.
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "deja_exec_batch", "arguments": { "steps": ["launchApp"] } }
+        }))
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), launch_started.notified())
+        .await
+        .expect("first launch should start");
+
+    // 2. Request 2 queues behind the lock, then is cancelled.
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "deja_exec_batch", "arguments": { "steps": ["launchApp"] } }
+        }))
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    client
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "method": "$/cancelRequest",
+            "params": { "id": 2 }
+        }))
+        .await;
+
+    // 3. The cancellation answers while request 1 still holds the lock.
+    let cancelled = tokio::time::timeout(Duration::from_secs(2), client.recv())
+        .await
+        .expect("queued request cancellation must not wait for the lock holder");
+    assert_eq!(cancelled["id"], 2);
+    assert_eq!(cancelled["error"]["code"], -32800);
+
+    unblock_launch.notify_one();
+    let first = client.recv().await;
+    assert_eq!(first["id"], 1);
+    client.close_and_join().await;
 }

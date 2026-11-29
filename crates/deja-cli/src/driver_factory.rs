@@ -125,6 +125,9 @@ pub struct DriverContext {
     pub env: BTreeMap<String, String>,
     /// Optional batch-shared staged build artifact verified once and reused across shard workers.
     pub staged_build: Option<SharedStagedBuild>,
+    /// Optional resolved runtime string (for example `"chromium-158.0.8127.38@1280x800"` or
+    /// `"ios-27.2"`) passed into daemon pooling so browser upgrades invalidate stale warm drivers.
+    pub resolved_runtime: Option<String>,
 }
 
 /// Abstract factory for constructing concrete [`PlatformDriver`] instances.
@@ -164,6 +167,76 @@ pub trait DriverFactory: Send + Sync {
         ctx: &'a DriverContext,
         cancel: &'a CancellationToken,
     ) -> FactoryFuture<'a, Result<(), DriverFactoryError>>;
+
+    /// Perform lightweight context validation before reusing an existing warm pooled driver
+    /// (for example verifying an iOS `.app` bundle's `Info.plist` `CFBundleIdentifier` or Web
+    /// `device`/`screenSize` bounds) so invalid builds or mismatched `appId`s still fail closed
+    /// with exit `2`.
+    fn validate_warm_context(&self, _ctx: &DriverContext) -> Result<(), DriverFactoryError> {
+        Ok(())
+    }
+
+    /// Return the wrapped direct [`DriverFactory`] when this factory proxies through a daemon,
+    /// allowing `--no-daemon`, `DEJA_NO_DAEMON=1`, and `deja daemon start --foreground` to unwrap
+    /// without recursion.
+    fn unwrapped_without_daemon(&self) -> Option<Arc<dyn DriverFactory>> {
+        None
+    }
+}
+
+impl dyn DriverFactory + 'static {
+    /// Unwrap any daemon proxy wrapper layers to obtain the underlying direct [`DriverFactory`].
+    #[must_use]
+    pub fn without_daemon(self: Arc<Self>) -> Arc<dyn DriverFactory> {
+        let mut current = self;
+        while let Some(inner) = current.unwrapped_without_daemon() {
+            current = inner;
+        }
+        current
+    }
+}
+
+/// Validate platform/device/build configuration fields for [`RealDriverFactory`] without spawning
+/// a simulator runner or Chromium process.
+pub fn validate_real_driver_context(ctx: &DriverContext) -> Result<(), DriverFactoryError> {
+    match ctx.platform.as_str() {
+        // A batch that already staged an immutable, fingerprint-verified copy keeps using it even
+        // if the source `.app` is rebuilt or briefly removed, matching `create_driver`.
+        "ios" => match ctx.staged_build {
+            Some(ref staged) => match ctx.expected_build_fingerprint {
+                Some(ref expected) if staged.fingerprint() != expected => {
+                    Err(DriverFactoryError::UnsupportedOrConfig(format!(
+                        "staged iOS `.app` bundle fingerprint ({}) does not match expected ({expected})",
+                        staged.fingerprint()
+                    )))
+                }
+                _ => verify_ios_app_bundle(staged.app_path(), &ctx.app_id)
+                    .map_err(DriverFactoryError::UnsupportedOrConfig),
+            },
+            None => verify_ios_app_bundle(&ctx.build_path, &ctx.app_id)
+                .map_err(DriverFactoryError::UnsupportedOrConfig),
+        },
+        "android" => Err(DriverFactoryError::UnsupportedOrConfig(
+            "native Android driver execution is not wired yet (tracked in Phase 4 / DEJA-66)"
+                .to_string(),
+        )),
+        "web" => {
+            if ctx.device != "chromium" {
+                return Err(DriverFactoryError::UnsupportedOrConfig(format!(
+                    "web `device` must be \"chromium\" (got {:?})",
+                    ctx.device
+                )));
+            }
+            if let Some(val) = ctx.screen_size.as_ref() {
+                ScreenSize::parse(val)
+                    .map_err(|err| DriverFactoryError::UnsupportedOrConfig(err.to_string()))?;
+            }
+            Ok(())
+        }
+        other => Err(DriverFactoryError::UnsupportedOrConfig(format!(
+            "unsupported platform {other:?}"
+        ))),
+    }
 }
 
 /// Production [`DriverFactory`] wiring `IosDriver` and `WebDriver` (with clear exit-2 notice for Android Phase 4 stub).
@@ -399,6 +472,10 @@ impl DriverFactory for RealDriverFactory {
             }
             Ok(())
         })
+    }
+
+    fn validate_warm_context(&self, ctx: &DriverContext) -> Result<(), DriverFactoryError> {
+        validate_real_driver_context(ctx)
     }
 }
 
@@ -1326,6 +1403,74 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    #[test]
+    fn warm_validation_uses_staged_bundle_after_source_app_is_removed_and_wire_sends_it() {
+        let unique = format!(
+            "deja-stage-warm-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
+        let app_dir = root.join("Demo.app");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(
+            app_dir.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.demo</string>
+</dict></plist>
+"#,
+        )
+        .unwrap();
+        fs::write(app_dir.join("Demo"), b"fake-mach-o").unwrap();
+
+        let staged = SharedStagedBuild::new(
+            stage_and_verify_ios_app_bundle(&app_dir, "com.example.demo", None).unwrap(),
+        );
+        let fingerprint = staged.fingerprint().to_string();
+        // The build pipeline removes the source bundle mid-batch.
+        fs::remove_dir_all(&app_dir).unwrap();
+
+        let mut ctx = DriverContext {
+            platform: "ios".to_string(),
+            app_id: "com.example.demo".to_string(),
+            device: "00000000-0000-4000-8000-000000000001".to_string(),
+            build_path: app_dir.clone(),
+            expected_build_fingerprint: Some(fingerprint),
+            workspace_root: root.clone(),
+            staged_build: Some(staged.clone()),
+            disable_animations: true,
+            crash_report_grace_ms: 0,
+            crash_report_dir: None,
+            deja_home: None,
+            headless: None,
+            screen_size: None,
+            timeout_ms: 30_000,
+            env: BTreeMap::new(),
+            resolved_runtime: None,
+        };
+        validate_real_driver_context(&ctx).expect("staged bundle must satisfy warm validation");
+
+        let wire = crate::daemon::protocol::WireDriverContext::from_driver_context(&ctx);
+        assert_eq!(wire.build_path, staged.app_path());
+        validate_real_driver_context(&wire.into_driver_context())
+            .expect("daemon-side validation must check the staged copy");
+
+        ctx.expected_build_fingerprint = Some("0".repeat(64));
+        assert!(validate_real_driver_context(&ctx).is_err());
+
+        ctx.staged_build = None;
+        assert!(
+            validate_real_driver_context(&ctx).is_err(),
+            "without a staged copy the removed source bundle must still be rejected"
+        );
+        drop(staged);
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn prepare_batch_build_cancellation_signals_worker_awaits_and_cleans_staging_dir() {
         let unique = format!(
@@ -1368,6 +1513,7 @@ mod tests {
             screen_size: None,
             timeout_ms: 30_000,
             env: BTreeMap::new(),
+            resolved_runtime: None,
         };
         let pre_res = factory.prepare_batch_build(&ctx, &pre_cancel).await;
         assert!(
