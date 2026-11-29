@@ -108,14 +108,19 @@ impl WarmSessionState {
         }
     }
 
-    /// Release any held daemon-backed driver lease (`driver.shutdown()` -> `LeaseRelease`) while
-    /// keeping `installed_build_fingerprint` and `installed_runtime` intact so subsequent tool
-    /// calls re-acquire the warm pooled driver immediately without blocking other clients or
-    /// preventing daemon idle TTL shutdown.
+    /// Release any held daemon-backed driver lease (`driver.shutdown()` -> `LeaseRelease`) so
+    /// other clients and the daemon idle TTL are not blocked between tool calls.
+    ///
+    /// Also forgets the installed build and runtime: once the lease is released, another client
+    /// (for example `deja run` from a different worktree with the same app ID) can lease the same
+    /// warm simulator and install a different build. The next tool call must reinstall rather than
+    /// trust a fingerprint it no longer owns, or it would verify one build and record another.
     pub async fn release_daemon_lease_if_any(&mut self) {
         if self.driver.as_ref().is_some_and(|d| d.is_daemon_backed())
             && let Some(driver) = self.driver.take()
         {
+            self.installed_build_fingerprint = None;
+            self.installed_runtime = None;
             let _ = tokio::time::timeout(DRIVER_SHUTDOWN_TIMEOUT, driver.shutdown()).await;
         }
     }

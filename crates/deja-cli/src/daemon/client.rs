@@ -36,6 +36,9 @@ use crate::driver_factory::{
 
 const AUTO_START_POLL_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTO_START_POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// Fresh daemon children an auto-start may spawn after an old daemon releases `daemon.lock`
+/// mid-startup (see [`ensure_background_daemon_started_with_exe`]).
+const MAX_AUTO_START_RESPAWNS: u32 = 2;
 const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(12);
 const CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -1072,33 +1075,41 @@ pub async fn ensure_background_daemon_started_with_exe(
         Err(_) => {}
     }
 
-    let mut cmd = tokio::process::Command::new(exe);
-    cmd.args([
-        "daemon",
-        "start",
-        "--foreground",
-        "--idle-timeout",
-        &idle_timeout_secs.to_string(),
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null())
-    .process_group(0)
-    .kill_on_drop(false)
-    .env_clear();
+    let spawn_child = || -> Result<tokio::process::Child, DaemonPathError> {
+        let mut cmd = tokio::process::Command::new(exe);
+        cmd.args([
+            "daemon",
+            "start",
+            "--foreground",
+            "--idle-timeout",
+            &idle_timeout_secs.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .kill_on_drop(false)
+        .env_clear();
 
-    for key in ALLOWED_DAEMON_SPAWN_ENV_KEYS {
-        if let Some(val) = env.get(*key) {
-            cmd.env(key, val);
+        for key in ALLOWED_DAEMON_SPAWN_ENV_KEYS {
+            if let Some(val) = env.get(*key) {
+                cmd.env(key, val);
+            }
         }
-    }
-    cmd.env("DEJA_DAEMON_DIR", &paths.dir);
-    cmd.env("TMPDIR", &daemon_tmp_dir);
+        cmd.env("DEJA_DAEMON_DIR", &paths.dir);
+        cmd.env("TMPDIR", &daemon_tmp_dir);
+        cmd.spawn().map_err(DaemonPathError::Io)
+    };
 
-    let mut child = cmd.spawn().map_err(DaemonPathError::Io)?;
-    let spawned_pid = child.id();
+    let mut child = spawn_child()?;
+    let mut spawned_pid = child.id();
     let deadline = Instant::now() + poll_timeout;
     let mut child_exit_status: Option<std::process::ExitStatus> = None;
+    // Set when our child has exited while another process held `daemon.lock`: either a concurrent
+    // starter that is still publishing its socket, or an old daemon that is draining after
+    // `daemon stop` / idle TTL (its socket is unlinked first, its lock released last).
+    let mut lock_held_after_child_exit = false;
+    let mut respawns = 0u32;
 
     while Instant::now() < deadline {
         if cancel.is_cancelled() {
@@ -1138,7 +1149,7 @@ pub async fn ensure_background_daemon_started_with_exe(
         // keep polling until it is ready or the startup deadline expires.
         if let Some(status) = child_exit_status {
             match probe_daemon_lock_held(paths) {
-                Ok(true) => {}
+                Ok(true) => lock_held_after_child_exit = true,
                 Ok(false) => {
                     // One final connect check in case the winner already finished publishing &
                     // something transient happened.
@@ -1154,6 +1165,18 @@ pub async fn ensure_background_daemon_started_with_exe(
                             socket_path: meta.socket_path,
                             idle_timeout_secs: meta.idle_timeout_secs,
                         });
+                    }
+                    // The lock holder went away without serving: an old daemon finished its
+                    // shutdown drain. Our child exited only because that lock was held, so start
+                    // a fresh one instead of failing the caller (bounded so a child that fails
+                    // for its own reasons still surfaces its error).
+                    if lock_held_after_child_exit && respawns < MAX_AUTO_START_RESPAWNS {
+                        respawns += 1;
+                        lock_held_after_child_exit = false;
+                        child_exit_status = None;
+                        child = spawn_child()?;
+                        spawned_pid = child.id();
+                        continue;
                     }
                     return Err(DaemonPathError::Io(std::io::Error::other(format!(
                         "Déjà daemon exited prematurely during startup with status {status}"

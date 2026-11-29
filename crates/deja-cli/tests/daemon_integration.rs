@@ -2382,3 +2382,44 @@ fn regression_r1_f9_daemon_uses_stable_owned_tmpdir_and_survives_caller_tmpdir_d
     assert_eq!(stop.status.code(), Some(0));
     assert!(!daemon_tmp.exists());
 }
+
+#[tokio::test]
+async fn regression_deja78_auto_start_respawns_after_old_daemon_releases_lock_mid_startup() {
+    // An old daemon draining after `daemon stop` / idle TTL has already unlinked `deja.sock` but
+    // still holds `daemon.lock`. A starter racing it must not fail once that lock is released
+    // without a server: its own child exited only because the lock was held, so it respawns.
+    let dir = ShortDaemonDir::new("d78-drain");
+    let paths = DaemonPaths::from_dir(dir.path().to_path_buf()).unwrap();
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_deja"));
+    let env = BTreeMap::from([(
+        "DEJA_DAEMON_DIR".to_string(),
+        dir.path().to_string_lossy().into_owned(),
+    )]);
+
+    let draining_lock = acquire_daemon_lock(&paths).unwrap().expect("draining lock");
+    let release = tokio::spawn(async move {
+        // Long enough for the starter's own child to start, see the held lock and exit.
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        drop(draining_lock);
+    });
+
+    let info = ensure_background_daemon_started_with_exe(
+        &paths,
+        &env,
+        60,
+        &exe,
+        Duration::from_secs(5),
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("starter must respawn once the draining daemon releases daemon.lock");
+    release.await.unwrap();
+    assert_ne!(info.pid, std::process::id());
+
+    let client = DaemonClient::connect(&paths).await.unwrap();
+    client
+        .shutdown_daemon(&CancellationToken::new())
+        .await
+        .unwrap();
+    assert_lock_released(&paths).await;
+}

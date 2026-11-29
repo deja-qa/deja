@@ -176,8 +176,42 @@ impl WireDriverContext {
     /// environment variables and absolutizing relative Chromium binary overrides.
     #[must_use]
     pub fn from_driver_context(ctx: &DriverContext) -> Self {
+        match std::env::current_dir() {
+            Ok(cwd) => Self::from_driver_context_with_cwd(ctx, &cwd),
+            Err(_) => Self::from_driver_context_inner(ctx, None),
+        }
+    }
+
+    /// [`Self::from_driver_context`] with an explicit caller working directory.
+    ///
+    /// Relative `DEJA_HOME` values (the `deja_home` field and the forwarded env var) are resolved
+    /// against the caller's directory, as the direct iOS path does, because the shared daemon's own
+    /// working directory belongs to whichever caller happened to spawn it.
+    #[must_use]
+    pub fn from_driver_context_with_cwd(ctx: &DriverContext, cwd: &Path) -> Self {
+        Self::from_driver_context_inner(ctx, Some(cwd))
+    }
+
+    fn from_driver_context_inner(ctx: &DriverContext, cwd: Option<&Path>) -> Self {
         let mut env = filter_driver_env_for_context(&ctx.platform, ctx.headless, &ctx.env);
-        absolutize_chrome_env_paths(&mut env);
+        let mut deja_home = ctx.deja_home.clone();
+        if let Some(cwd) = cwd {
+            absolutize_chrome_env_paths_with_cwd(&mut env, cwd);
+            if let Some(home) = deja_home.as_mut()
+                && !home.as_os_str().is_empty()
+                && !home.is_absolute()
+            {
+                *home = lexical_normalize(&cwd.join(&*home));
+            }
+            if let Some(val) = env.get_mut("DEJA_HOME") {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() && !Path::new(trimmed).is_absolute() {
+                    *val = lexical_normalize(&cwd.join(trimmed))
+                        .to_string_lossy()
+                        .into_owned();
+                }
+            }
+        }
         Self {
             platform: ctx.platform.clone(),
             device: ctx.device.clone(),
@@ -188,7 +222,7 @@ impl WireDriverContext {
             disable_animations: ctx.disable_animations,
             crash_report_grace_ms: ctx.crash_report_grace_ms,
             crash_report_dir: ctx.crash_report_dir.clone(),
-            deja_home: ctx.deja_home.clone(),
+            deja_home,
             headless: ctx.headless,
             screen_size: ctx.screen_size.clone(),
             timeout_ms: ctx.timeout_ms,
@@ -748,6 +782,45 @@ pub enum ServerMessage {
 mod tests {
     use super::*;
     use deja_core::CrashSignalSource;
+
+    #[test]
+    fn relative_deja_home_resolves_against_caller_cwd_not_daemon_cwd() {
+        let mut env = BTreeMap::new();
+        env.insert("DEJA_HOME".to_string(), "./.deja-env".to_string());
+        let ctx = DriverContext {
+            platform: "ios".to_string(),
+            device: "11111111-2222-3333-4444-555555555555".to_string(),
+            app_id: "dev.deja.app".to_string(),
+            build_path: PathBuf::from("/tmp/App.app"),
+            expected_build_fingerprint: None,
+            workspace_root: PathBuf::from("/tmp/ws"),
+            disable_animations: true,
+            crash_report_grace_ms: 0,
+            crash_report_dir: None,
+            deja_home: Some(PathBuf::from(".deja")),
+            headless: None,
+            screen_size: None,
+            timeout_ms: 30_000,
+            env,
+            staged_build: None,
+            resolved_runtime: None,
+        };
+        let caller = Path::new("/wt/caller-a");
+        let wire = WireDriverContext::from_driver_context_with_cwd(&ctx, caller);
+        assert_eq!(
+            wire.deja_home.as_deref(),
+            Some(Path::new("/wt/caller-a/.deja"))
+        );
+        assert_eq!(
+            wire.env.get("DEJA_HOME").map(String::as_str),
+            Some("/wt/caller-a/.deja-env")
+        );
+
+        let mut abs_ctx = ctx;
+        abs_ctx.deja_home = Some(PathBuf::from("/abs/home"));
+        let wire = WireDriverContext::from_driver_context_with_cwd(&abs_ctx, caller);
+        assert_eq!(wire.deja_home.as_deref(), Some(Path::new("/abs/home")));
+    }
 
     #[test]
     fn wait_selector_request_round_trips_fail_fast_min_wait() {

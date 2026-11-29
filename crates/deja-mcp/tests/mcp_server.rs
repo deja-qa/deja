@@ -131,6 +131,7 @@ struct MockDriver {
     block_on_launch: Option<Arc<Notify>>,
     launch_started: Option<Arc<Notify>>,
     on_launch: Option<OnLaunchHook>,
+    daemon_backed: bool,
 }
 
 impl MockDriver {
@@ -146,7 +147,13 @@ impl MockDriver {
             block_on_launch: None,
             launch_started: None,
             on_launch: None,
+            daemon_backed: false,
         }
+    }
+
+    fn daemon_backed(mut self) -> Self {
+        self.daemon_backed = true;
+        self
     }
 
     fn with_blocking_launch(mut self, started: Arc<Notify>, unblock: Arc<Notify>) -> Self {
@@ -164,6 +171,10 @@ impl MockDriver {
 impl PlatformDriver for MockDriver {
     fn platform(&self) -> &'static str {
         "ios"
+    }
+
+    fn is_daemon_backed(&self) -> bool {
+        self.daemon_backed
     }
 
     fn capabilities(&self) -> &DriverCapabilities {
@@ -3641,4 +3652,57 @@ async fn regression_r3_f6_remember_requires_explicit_entry_flow_header() {
         "web flow with url: header should succeed: {w_ok}"
     );
     web_client.close_and_join().await;
+}
+
+#[tokio::test]
+async fn regression_deja78_daemon_lease_release_forces_reinstall_on_next_call() {
+    // A released daemon lease lets another client lease the same warm simulator and install a
+    // different build, so MCP must not trust its remembered fingerprint on the next tool call.
+    let ws = TempWs::new("d78-reinstall");
+    let build_file = ws.write_bytes("build/App.bin", b"binary-v1");
+    ws.write(
+        "flows/basic.yaml",
+        "appId: dev.deja.mcp.test\n---\n- launchApp\n- assertVisible: Home\n",
+    );
+    let tree = make_hierarchy(TEST_APP_ID, vec![make_node(0, "home", "Home")]);
+    let driver = MockDriver::new(vec![tree]).daemon_backed();
+    let factory = Arc::new(MockFactory::new(Some("ios-27.2"), driver));
+    let install_count = factory.install_count.clone();
+    let shutdown_count = factory.driver.shutdown_count.clone();
+
+    let mut client = McpTestClient::spawn(
+        default_config(&ws, Some(build_file)),
+        factory.clone(),
+        FramingMode::NewlineDelimited,
+        CancellationToken::new(),
+    );
+
+    let rem = client
+        .call_tool(
+            json!(1),
+            "deja_remember",
+            json!({"goal": "Open home", "flow": "flows/basic.yaml"}),
+        )
+        .await;
+    assert_eq!(rem["result"]["isError"], false, "remember failed: {rem}");
+    assert_eq!(install_count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        shutdown_count.load(Ordering::SeqCst),
+        1,
+        "daemon lease must be released after the tool call"
+    );
+
+    for (id, expected) in [(2, 2), (3, 3)] {
+        let run = client
+            .call_tool(json!(id), "deja_run", json!({"goal": "Open home"}))
+            .await;
+        assert_eq!(run["result"]["isError"], false, "run failed: {run}");
+        assert_eq!(
+            install_count.load(Ordering::SeqCst),
+            expected,
+            "each call after a released daemon lease must reinstall the build"
+        );
+    }
+
+    client.close_and_join().await;
 }
