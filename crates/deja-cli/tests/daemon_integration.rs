@@ -822,6 +822,21 @@ fn cli_daemon_status_cleans_stale_socket_and_metadata_when_lock_unlocked() {
     assert!(!dir.path().join("daemon.json").exists());
 }
 
+/// `daemon.lock` is an `flock`, which belongs to the open file description. A `fork()` from
+/// another test thread in this process briefly shares the daemon's descriptor until that child
+/// `exec`s and closes its `O_CLOEXEC` copies, so the release can trail the server task by a few
+/// milliseconds under parallel load. Poll with a bound instead of asserting instantly.
+async fn assert_lock_released(paths: &DaemonPaths) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while probe_daemon_lock_held(paths).unwrap() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "daemon.lock still held 2s after shutdown"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
 async fn security_rejects_symlinks_and_world_readable_modes_fail_closed() {
     // 1. Symlink `daemon_dir`.
@@ -1408,7 +1423,7 @@ async fn shutdown_rpc_and_sigterm_tear_down_all_pooled_drivers_and_files() {
     assert_eq!(factory.total_shutdowns(), 2);
     assert!(!paths.socket.exists());
     assert!(!paths.metadata.exists());
-    assert!(!probe_daemon_lock_held(&paths).unwrap());
+    assert_lock_released(&paths).await;
 
     // Part B: Real foreground daemon subprocess cleans up cleanly on `SIGTERM`.
     let dir_fg = ShortDaemonDir::new("sigterm");
@@ -1449,7 +1464,7 @@ async fn shutdown_rpc_and_sigterm_tear_down_all_pooled_drivers_and_files() {
     assert_eq!(status.code(), Some(143));
     assert!(!paths_fg.socket.exists());
     assert!(!paths_fg.metadata.exists());
-    assert!(!probe_daemon_lock_held(&paths_fg).unwrap());
+    assert_lock_released(&paths_fg).await;
 }
 
 // ===========================================================================
@@ -2018,6 +2033,7 @@ async fn regression_r1_f1_mcp_releases_daemon_lease_after_tool_call_while_stayin
         crash_report_dir: None,
         disable_animations: true,
         stale_build: None,
+        action_fail_fast_min_wait_ms: None,
         env: BTreeMap::new(),
         process_env: BTreeMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
         forbidden_values: Vec::new(),

@@ -236,6 +236,11 @@ pub struct WireWaitSelectorRequest {
     pub stable_polls: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fail_fast_on_settle_polls: Option<usize>,
+    /// DEJA-88 minimum wait before an action lookup may fail fast on a settled screen.
+    #[serde(default)]
+    pub fail_fast_min_wait_secs: u64,
+    #[serde(default)]
+    pub fail_fast_min_wait_nanos: u32,
     pub timeout_secs: u64,
     pub timeout_nanos: u32,
     pub include_system_ui: bool,
@@ -255,6 +260,8 @@ impl WireWaitSelectorRequest {
             wait_stable: req.wait_stable,
             stable_polls: req.stable_polls,
             fail_fast_on_settle_polls: req.fail_fast_on_settle_polls,
+            fail_fast_min_wait_secs: req.fail_fast_min_wait.as_secs(),
+            fail_fast_min_wait_nanos: req.fail_fast_min_wait.subsec_nanos(),
             timeout_secs: req.timeout.as_secs(),
             timeout_nanos: req.timeout.subsec_nanos(),
             include_system_ui: req.include_system_ui,
@@ -273,6 +280,10 @@ impl WireWaitSelectorRequest {
             wait_stable: self.wait_stable,
             stable_polls: self.stable_polls,
             fail_fast_on_settle_polls: self.fail_fast_on_settle_polls,
+            fail_fast_min_wait: Duration::new(
+                self.fail_fast_min_wait_secs,
+                self.fail_fast_min_wait_nanos,
+            ),
             timeout: Duration::new(self.timeout_secs, self.timeout_nanos),
             include_system_ui: self.include_system_ui,
             return_hierarchy: self.return_hierarchy,
@@ -737,6 +748,25 @@ pub enum ServerMessage {
 mod tests {
     use super::*;
     use deja_core::CrashSignalSource;
+
+    #[test]
+    fn wait_selector_request_round_trips_fail_fast_min_wait() {
+        for min_wait in [Duration::ZERO, Duration::from_millis(2_500), Duration::MAX] {
+            let mut req = WaitSelectorRequest::visible(
+                "dev.deja.app",
+                Selector::default(),
+                Duration::from_secs(5),
+            );
+            req.fail_fast_on_settle_polls = Some(3);
+            req.fail_fast_min_wait = min_wait;
+            let wire = WireWaitSelectorRequest::from_request(&req, false);
+            let json = serde_json::to_string(&wire).expect("serialize");
+            let back: WireWaitSelectorRequest = serde_json::from_str(&json).expect("deserialize");
+            let decoded = back.into_request();
+            assert_eq!(decoded.fail_fast_min_wait, min_wait);
+            assert_eq!(decoded.fail_fast_on_settle_polls, Some(3));
+        }
+    }
 
     #[test]
     fn all_ten_driver_error_variants_round_trip_losslessly() {
