@@ -99,7 +99,9 @@ workspaces.
 | Optional `mcp.explore` | DEJA-9. `true` registers the `deja_explore` tool in `deja mcp`. Default `false`: the server is replay only. See [MCP server](#mcp-server). |
 | Optional `flowsDir` | With `manifest` only. A relative folder inside `workspaceRoot`, outside `.deja/` (default `".maestro/flows/deja"`). Where cold exploration and `deja migrate` write a flow as your own file. |
 
-When no timeout field is set, `DEJA_TIMEOUT_MS` supplies the default. `DEJA_MAESTRO` is rejected (see [Engine](#engine)). `ANDROID_HOME`/
+When neither `timeoutMs` nor the legacy `maestro.timeoutMs` is set, `DEJA_TIMEOUT_MS` sets the flow
+execution timeout. `verificationTimeoutMs` does not override it, and verification uses the same
+value when `verificationTimeoutMs` is not set. `DEJA_MAESTRO` is rejected (see [Engine](#engine)). `ANDROID_HOME`/
 `ANDROID_SDK_ROOT` and `JAVA_HOME` come from the environment and are not serialized into reports.
 By default a missing `tapOn`, `longPressOn` or `doubleTapOn` target waits the full step timeout, like Maestro (DEJA-88).
 `DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS` (`0` to `30000`) lets a static screen end that wait early after the given time. `swipe` origins keep failing fast.
@@ -721,8 +723,9 @@ model at all. See [Exploration, AI testing and optimization](PATH_MEMORY_AND_EXP
 
 The retired TypeScript prototype explored through OpenClaw with Kimi K3.1 Pro on Cerebras, set by
 `openClawModel` and `openClawBaseUrl`. That was the hackathon setup, not a requirement. The Rust CLI
-ignores those two keys and rejects an `openClaw` section. The prototype's runs in
-`demo/live-evidence/` are still the only measured exploration results.
+ignores those two keys and rejects an `openClaw` section. Every measured exploration result so far
+comes from that prototype, for example the runs in `demo/live-evidence/` and the cold-run samples in
+`spikes/001-android-deja/evidence/`.
 
 ## Safety rules
 
@@ -758,8 +761,9 @@ take and two complete 58-second decode/evidence rehearsals. Regenerate with
 
 - Rust 1.89+ (edition 2024), one standalone binary with no JVM, Node, Bun or Maestro install
 - A native `maestro/v1` interpreter (`deja-flow`)
-- iOS Simulator driver with an embedded Swift XCTest runner, an Android driver over `adb`, and a
-  Chromium driver over the Chrome DevTools Protocol
+- iOS Simulator driver with an embedded Swift XCTest runner and a Chromium driver over the Chrome
+  DevTools Protocol. An Android driver over `adb` is scaffolded but not wired into the CLI yet
+  (DEJA-66)
 - SQLite through `rusqlite` (bundled), `rustls` only
 - A local stdio MCP server (`deja mcp`)
 - No fixed model or provider (see [Models](#models))
