@@ -2352,17 +2352,18 @@ fn regression_r1_f9_daemon_uses_stable_owned_tmpdir_and_survives_caller_tmpdir_d
         .unwrap();
     assert_eq!(start.status.code(), Some(0));
 
-    // Daemon must have created its own `0o700` `<daemon_dir>/tmp` directory.
-    let daemon_tmp = dir.path().join("tmp");
-    let tmp_meta = fs::symlink_metadata(&daemon_tmp).expect("daemon tmp dir must exist");
-    assert!(tmp_meta.is_dir() && !tmp_meta.file_type().is_symlink());
-    assert_eq!(tmp_meta.permissions().mode() & 0o777, 0o700);
+    // The daemon's `TMPDIR` is its own private `0o700` daemon directory (no `tmp/` subdirectory,
+    // which keeps Chromium's singleton socket path short).
+    let dir_meta = fs::symlink_metadata(dir.path()).expect("daemon dir must exist");
+    assert!(dir_meta.is_dir() && !dir_meta.file_type().is_symlink());
+    assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
+    assert!(!dir.path().join("tmp").exists());
 
     // Delete Client 1's ephemeral `TMPDIR` completely.
     fs::remove_dir_all(ephemeral_tmp.path()).unwrap();
     assert!(!ephemeral_tmp.path().exists());
 
-    // Client 2 queries daemon status cleanly and daemon-owned tmp dir remains intact until stop.
+    // Client 2 queries daemon status cleanly after the starter's `TMPDIR` is gone.
     let status = deja_bin_with_daemon(dir.path())
         .args(["daemon", "status", "--json"])
         .output()
@@ -2370,15 +2371,14 @@ fn regression_r1_f9_daemon_uses_stable_owned_tmpdir_and_survives_caller_tmpdir_d
     assert_eq!(status.status.code(), Some(0));
     let status_json: Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(status_json["running"], true);
-    assert!(daemon_tmp.is_dir());
 
-    // `deja daemon stop` cleans up `<daemon_dir>/tmp` cleanly.
+    // `deja daemon stop` still succeeds; nothing outside the daemon's own files is removed.
     let stop = deja_bin_with_daemon(dir.path())
         .args(["daemon", "stop", "--json"])
         .output()
         .unwrap();
     assert_eq!(stop.status.code(), Some(0));
-    assert!(!daemon_tmp.exists());
+    assert!(dir.path().is_dir());
 }
 
 #[tokio::test]
@@ -2455,7 +2455,8 @@ async fn regression_r2_f5_daemon_binds_when_published_socket_path_is_at_the_limi
 #[test]
 fn regression_r3_f1_daemon_stop_never_deletes_preexisting_tmp_contents() {
     // A private daemon directory may already contain a `tmp/` subdirectory with the user's files.
-    // Start/stop must only remove the per-start instance directory the starter created.
+    // The daemon uses its own directory as `TMPDIR` and never deletes recursively, so start/stop
+    // must leave everything that predates it in place.
     let dir = ShortDaemonDir::new("r3-tmp");
     let tmp = dir.path().join("tmp");
     fs::create_dir_all(&tmp).unwrap();
@@ -2469,17 +2470,6 @@ fn regression_r3_f1_daemon_stop_never_deletes_preexisting_tmp_contents() {
         .output()
         .unwrap();
     assert!(start.status.success(), "start failed: {start:?}");
-    let instance_dirs: Vec<_> = fs::read_dir(&tmp)
-        .unwrap()
-        .filter_map(Result::ok)
-        .filter(|e| e.file_name().to_string_lossy().starts_with("inst-"))
-        .collect();
-    assert_eq!(
-        instance_dirs.len(),
-        1,
-        "one fresh per-start TMPDIR expected"
-    );
-
     let stop = deja_bin_with_daemon(dir.path())
         .args(["daemon", "stop"])
         .output()
@@ -2487,8 +2477,10 @@ fn regression_r3_f1_daemon_stop_never_deletes_preexisting_tmp_contents() {
     assert!(stop.status.success(), "stop failed: {stop:?}");
 
     assert_eq!(fs::read(&keep).unwrap(), b"user data");
-    assert!(
-        !instance_dirs[0].path().exists(),
-        "the daemon's own instance TMPDIR must be removed on stop"
-    );
+    let leftovers: Vec<_> = fs::read_dir(&tmp)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(leftovers, vec![std::ffi::OsString::from("preexisting.txt")]);
 }

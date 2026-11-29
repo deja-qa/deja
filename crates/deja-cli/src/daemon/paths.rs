@@ -17,8 +17,6 @@ pub const DAEMON_SOCKET_NAME: &str = "deja.sock";
 pub const DAEMON_METADATA_NAME: &str = "daemon.json";
 /// Exclusive advisory lock file guarding single-daemon startup and shutdown lifecycle.
 pub const DAEMON_LOCK_NAME: &str = "daemon.lock";
-/// Stable private temporary directory owned by the daemon (`<daemon_dir>/tmp`, `0o700`).
-pub const DAEMON_TMP_DIR_NAME: &str = "tmp";
 /// Hard cap on Unix domain socket path bytes (`sockaddr_un.sun_path` is 104 bytes on macOS
 /// including the NUL terminator, so valid paths must be strictly `< 104` bytes).
 pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
@@ -56,7 +54,6 @@ pub struct DaemonPaths {
     pub socket: PathBuf,
     pub metadata: PathBuf,
     pub lock: PathBuf,
-    pub tmp_dir: PathBuf,
 }
 
 impl DaemonPaths {
@@ -78,13 +75,11 @@ impl DaemonPaths {
         validate_socket_path_len(&socket)?;
         let metadata = dir.join(DAEMON_METADATA_NAME);
         let lock = dir.join(DAEMON_LOCK_NAME);
-        let tmp_dir = dir.join(DAEMON_TMP_DIR_NAME);
         Ok(Self {
             dir,
             socket,
             metadata,
             lock,
-            tmp_dir,
         })
     }
 
@@ -423,69 +418,6 @@ mod unix_impl {
                 validate_daemon_dir_secure(dir)
             }
             Err(err) => Err(DaemonPathError::Io(err)),
-        }
-    }
-
-    /// Ensure `<daemon_dir>/tmp` exists with strict `0o700` permissions and current-user ownership
-    /// so the persistent daemon never relies on a caller's ephemeral `TMPDIR`.
-    pub fn ensure_daemon_tmp_dir_secure(paths: &DaemonPaths) -> Result<PathBuf, DaemonPathError> {
-        ensure_daemon_dir_secure(&paths.dir)?;
-        ensure_daemon_dir_secure(&paths.tmp_dir)?;
-        Ok(paths.tmp_dir.clone())
-    }
-
-    /// Prefix of a per-start daemon temporary directory inside `<daemon_dir>/tmp`.
-    pub const DAEMON_INSTANCE_TMP_PREFIX: &str = "inst-";
-    /// Marker file proving a directory was freshly created by [`create_daemon_instance_tmp_dir`].
-    pub const DAEMON_INSTANCE_TMP_MARKER: &str = ".deja-daemon-instance";
-
-    /// Create a fresh, uniquely named `0o700` directory `<daemon_dir>/tmp/inst-<pid>-<nanos>` with
-    /// a marker file, for use as one daemon's `TMPDIR`.
-    ///
-    /// `create_dir` fails if the name already exists, so the directory never holds files that
-    /// predate this start. Only directories created here are ever removed recursively by
-    /// [`cleanup_daemon_instance_tmp_dir`].
-    pub fn create_daemon_instance_tmp_dir(paths: &DaemonPaths) -> Result<PathBuf, DaemonPathError> {
-        ensure_daemon_tmp_dir_secure(paths)?;
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = paths.tmp_dir.join(format!(
-            "{DAEMON_INSTANCE_TMP_PREFIX}{}-{nanos:x}",
-            std::process::id()
-        ));
-        DirBuilder::new().mode(0o700).create(&dir)?;
-        let marker = dir.join(DAEMON_INSTANCE_TMP_MARKER);
-        if let Err(err) = write_atomic_nofollow_excl_with_mode(&marker, b"", Some(0o600)) {
-            let _ = fs::remove_dir(&dir);
-            return Err(DaemonPathError::Io(err));
-        }
-        Ok(dir)
-    }
-
-    /// Remove `instance_dir` only when it is a real (non-symlink) directory directly inside
-    /// `<daemon_dir>/tmp`, named with [`DAEMON_INSTANCE_TMP_PREFIX`], and holding the
-    /// [`DAEMON_INSTANCE_TMP_MARKER`] regular file. Then remove `<daemon_dir>/tmp` itself only if it
-    /// is empty. Anything else is left untouched, so pre-existing files are never deleted.
-    pub fn cleanup_daemon_instance_tmp_dir(paths: &DaemonPaths, instance_dir: &Path) {
-        let is_instance = instance_dir.parent() == Some(paths.tmp_dir.as_path())
-            && instance_dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(DAEMON_INSTANCE_TMP_PREFIX))
-            && fs::symlink_metadata(instance_dir)
-                .is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
-            && fs::symlink_metadata(instance_dir.join(DAEMON_INSTANCE_TMP_MARKER))
-                .is_ok_and(|m| m.file_type().is_file());
-        if is_instance {
-            let _ = fs::remove_dir_all(instance_dir);
-        }
-        if fs::symlink_metadata(&paths.tmp_dir)
-            .is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
-        {
-            // Non-recursive: succeeds only when nothing else lives there.
-            let _ = fs::remove_dir(&paths.tmp_dir);
         }
     }
 
