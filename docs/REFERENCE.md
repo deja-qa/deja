@@ -36,12 +36,12 @@ cargo run -- guide
 cargo run --bin deja-repo-check -- --require-clean --check-chart
 ```
 
-The command table and sections below document the full Déjà CLI contract originally validated on the retired TypeScript/Bun prototype (reproducible at pre-`DEJA-75` commit `fedb4e5` via `bun run deja -- --help`) and currently being ported to native Rust in `DEJA-61`..`DEJA-67`:
+The native Rust CLI implements the commands below (`deja --help` lists them), except rows marked prototype only. Some sections still describe behavior first validated on the retired TypeScript/Bun prototype (pre-`DEJA-75` commit `fedb4e5`); a full rewrite is tracked in `DEJA-34`.
 
 | Command | Behavior |
 | --- | --- |
-| `explore <goal>` | Force Android cold exploration; independently verify and persist only a passing candidate. Web and iOS return `exploration-rejected` with zero model calls. |
-| `run <goal> [--rerun-failed]` | Compute exact identity and check memory first. A hit replays YAML; a normal miss explores; eligible Android stale-build memory enters one bounded repair; iOS with `staleBuild: "replay-last-verified"` replays the last verified YAML instead. A failed hit is recorded and is not reusable. |
+| `explore <goal>` | **Prototype only; not in the native CLI yet (DEJA-71).** Force Android cold exploration; independently verify and persist only a passing candidate. Web and iOS return `exploration-rejected` with zero model calls. |
+| `run <goal> [--rerun-failed]` | Compute exact identity and check memory first. A hit replays YAML; a normal miss in the classic store returns `exploration-rejected` (exit 3) and points to `deja remember`, while with `manifest` a goal with no manifest entry and no legacy walk returns `failed` (exit 1, `manifest lookup missed (not-found)`) and one that needs migration returns `needs-migration` (exit 6). Neither explores: the prototype explored on a miss, and native exploration is DEJA-71; eligible Android stale-build memory enters one bounded repair; iOS with `staleBuild: "replay-last-verified"` replays the last verified YAML instead. A failed hit is recorded and is not reusable. |
 | `remember <goal> --flow <candidate.yaml>` | Independently execute reviewed YAML and persist only after a complete pass. A bad product assertion remains a failure. |
 | `migrate [--dry-run]` | With a manifest: move the old store's walks (memory schema 3) into your own files plus manifest entries. See [Consumer-owned flows](#consumer-owned-flows-and-the-walk-manifest). |
 | `manifest check [--untracked]` | With a manifest: static check that your flow files still match the manifest. No device, Maestro, store or write. See [Manifest check](#manifest-check-a-lint-for-your-pull-requests). |
@@ -59,73 +59,17 @@ as one shell argument.
 
 ### Engine
 
-Déjà owns the Maestro that runs your flows, so a host depends on Déjà only. Each Déjà release pins
-one Maestro version and the sha256 of its release zip (`MAESTRO_ENGINE_PIN` in
-`packages/maestro/src/engine.ts`): 2.12.0, zip sha256
-`a6044a84542f522f434c5dc3d609e60c7446d423f3ed1b2ae513f5c48663ec5e`. A new pin is a Déjà release with
-iOS evidence; nothing upgrades silently.
+Déjà runs `maestro/v1` flows itself: the `deja` binary is a native Rust interpreter with its own
+drivers (`DejaXCTestRunner` on iOS, Chromium CDP on Web). There is no Maestro, JVM, Bun or Node to
+install, pin or override, and Déjà never reads or writes `~/.maestro`. Install a release binary
+with [`docs/examples/install-deja.sh`](examples/install-deja.sh) (see [Releasing](RELEASING.md)).
 
-```text
-$DEJA_HOME/maestro/<version>/maestro.zip            kept, so the checksum can be re-checked
-$DEJA_HOME/maestro/<version>/maestro/bin/maestro    the executable
-```
-
-`DEJA_HOME` defaults to `~/.local/share/deja`. Déjà never reads or writes `~/.maestro` or any other
-Maestro install, so other tools on the machine keep their own version, even while they run.
-
-#### Runtime home
-
-Maestro keeps its state under the JVM `user.home`: `.maestro/sessions` (a heartbeat file shared by
-every Maestro process, which also prunes it), `.maestro/deps` (unpacked `applesimutils` and
-`simulator-server`), `.maestro/analytics.json`, `.maestro/tests`, `.maestro/promotion-state.json`,
-`.maestro/analyze-notification.json`, `Library/Logs/maestro`, `.android` (adb keys) and, for Cloud,
-`.mobiledev/authtoken`. `XDG_STATE_HOME` moves only part of it (not `sessions` or `deps`), so Déjà
-sets `user.home` instead.
-
-Every Maestro process Déjà starts (`maestro test`, `maestro hierarchy`, `maestro mcp`, the
-`--version` probe, `deja doctor`, and the Maestro MCP proxy environment of the OpenClaw explorer)
-runs with `JAVA_TOOL_OPTIONS=-Duser.home=<runtime home>`, built by `maestroChildEnv` in
-`packages/maestro/src/runtime-home.ts`:
-
-```text
-$DEJA_HOME/runtime/<version>/     the pinned engine (for example runtime/2.12.0)
-$DEJA_HOME/runtime/override/      any override engine (maestro.executable or DEJA_MAESTRO)
-```
-
-- An existing `JAVA_TOOL_OPTIONS` is kept and ours is appended last. A path with spaces is quoted.
-- `HOME` is not changed, so `xcrun`, `simctl`, Xcode and the user's simulators work as before. The
-  device is chosen the same way.
-- An override engine is isolated too: Déjà never writes to `~/.maestro`, whichever Maestro runs. All
-  overrides share `runtime/override`.
-- `<runtime home>/Library/Logs/DiagnosticReports` is a link to the real folder, so Maestro's iOS
-  crash detection still finds reports. Déjà only reads through it.
-- Maestro's analytics and the analysis notice stay off (`MAESTRO_CLI_NO_ANALYTICS=1`,
-  `MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED=true`).
-- The first run in a new runtime home unpacks `deps` and creates the adb key, so it is a few seconds
-  slower (about 7 s measured on an iPhone 17 simulator: 26 s, then 19 s for `maestro hierarchy`).
-  The iOS driver is not cached under home: Maestro bundles it and installs it on the simulator.
-- A Maestro login (`maestro login`) and Cloud token in the real home are not visible to Déjà's
-  Maestro. Déjà runs local flows only.
-- Delete `$DEJA_HOME/runtime/<version>` at any time. It only holds Maestro's own state and logs.
-
-- `deja engine install` downloads the pinned release from Maestro's GitHub releases to a temp
-  folder, checks the sha256 (a mismatch fails closed), rejects archive paths that could leave the
-  folder (zip-slip, links), extracts with the system `unzip`, and renames the folder into place. A
-  failure leaves no partial folder. A folder that already matches the pin is skipped with no
-  download. A folder that does not match is never replaced: install stops and names it.
-- `deja doctor [--json]` reports the engine (version, path, pinned or override), Java (17 or newer),
-  Xcode and the iOS simulator runtimes (read-only; it boots nothing), and whether each matches the
-  tested range. Exit 1 if the engine is missing or out of range, or Java is too old. Xcode and
-  runtime differences only warn.
-- Runs use the pinned engine. `maestro.executable`, then `DEJA_MAESTRO`, override it; the report
-  (`engine.source: "override"`, `engine.overrideVia`) and the text output name the override. A run
-  without an install is exit 2 with the fix.
-- Range: the tested range is `>=2.12.0 <2.13.0`. The pinned engine is not executed (its version is
-  the pin). An override is asked for `--version`; outside the range, or with no readable version, the
-  run is refused (exit 2) unless `maestro.allowUntested` is `true`, which warns and records
-  `engine.inRange: false`. An override that cannot start fails as a launch failure (exit 1).
-- Reports carry `engine: { version, source, overrideVia?, inRange }` (optional, additive). The
-  summary line carries `engine=<x.y.z|unknown>`.
+- `deja doctor [--json]` reports the native engine, Xcode and the iOS Simulator runtimes, the cached
+  `DejaXCTestRunner` build, and (on Web) Chromium. It is read-only and boots nothing.
+- Reports carry `engine` with the native engine version; the summary line carries
+  `engine=<x.y.z|unknown>`.
+- `maestro.executable` and `DEJA_MAESTRO` are rejected with a clear error. `maestro.timeoutMs` and
+  `maestro.allowUntested` are accepted with a deprecation warning; use top-level `timeoutMs`.
 
 ### Configuration
 
@@ -138,12 +82,12 @@ workspaces.
 | --- | --- |
 | `workspaceRoot` | Canonical workspace boundary, relative to the config file. `.deja/` lives here. |
 | `appId`, `platform`, `buildPath`, `device` | App/platform identity, APK or static tree to fingerprint, and execution target. |
-| `openClawModel`, `openClawBaseUrl`, `explorationTimeoutSeconds` | Android cold-exploration model/provider and bound. |
+| `openClawModel`, `openClawBaseUrl`, `explorationTimeoutSeconds` | Retired with the TypeScript prototype. The Rust CLI ignores them. No exploration backend ships yet, so there is no model setting; see [Models](#models). |
 | `verificationTimeoutMs`, `maestro.timeoutMs` | Independent verification and Maestro execution limits in milliseconds. |
 | `fixtureCredentials` | Explicit deterministic fixture values only; never real user credentials. Values are redacted from CLI output/reports. |
-| Optional `maestro.executable` | Override of the pinned Maestro (see [Engine](#engine)). Omit it to use the pinned engine. |
+| Optional `maestro.executable` | No longer supported: Déjà runs flows natively (see [Engine](#engine)). Setting it is an error. |
 | Optional `maestro.allowUntested` | `true` runs an override outside the tested Maestro range with a warning instead of refusing. Default `false`. |
-| `openClaw.executable`, `openClaw.mcpProxy` | Executable name and the workspace-local Android MCP proxy. |
+| `openClaw` section | No longer supported: Déjà does not use OpenClaw. Setting it is an error. |
 | `repair.sourceRoots`, `repair.permittedFileTypes`, `repair.affectedFiles`, `repair.timeBudgetMs` | Closed Android repair allowlist and one shared deadline. No repair block is permitted for Web. |
 | Optional `crashReportGraceMs` | iOS only. Integer milliseconds, default `10000`, `0` turns it off, maximum `120000`. How long Déjà waits for a crash report after a failed attempt it labels `selector`, `navigation` or `unknown`, before the next attempt starts. See [Rerun a failed walk](#rerun-a-failed-walk-flaky-and-crash-results). |
 | Optional `junit` | Path for Maestro's JUnit report, relative to the config file. Same as `--junit`; the flag wins. Off when neither is set. |
@@ -152,12 +96,15 @@ workspaces.
 | iOS `adapter`, `.app` `buildPath`, simulator-UDID `device` | Exact native bundle-tree/adapter identity and explicit `--platform ios` execution on the dedicated simulator. No repair block is permitted. |
 | iOS-only optional `staleBuild` | WALK-021. Off by default (a stale build returns `repair-rejected`). `"replay-last-verified"` replays the latest verified walk's stored YAML on a new build fingerprint, after the store re-checks its checksum. A pass stores that same YAML for the new build, so the next run is an exact hit. That pass **replaces the old build's entry** (one entry per goal, app, platform, adapter and browser) and **restarts its validation and repair history** at one entry, so rolling back to the old build triggers another replay. Keeping history across builds is tracked as DEJA-12. The stored walk has `origin: "replayed-on-new-build"` (not `remember`), because only the automatic replay verified it on this build and no person reviewed it there. The store refuses the write, before storing anything, if the file's bytes differ from the replayed ones. A fail reports the real Maestro failure and stores nothing, so every later run on that build replays again (one Maestro run each); it never repairs or explores. Model calls are 0 either way, and the report's `replayedOnNewBuild` names the build the YAML was last verified on. No prior verified walk keeps `repair-rejected`. Any other value, or any other platform, is a configuration error, and core also refuses the policy when `identity.platform` is not `ios`. |
 | Optional `manifest` | DEJA-36. A relative `.json` path inside `workspaceRoot`, for example `"deja.walks.json"`. Turns on consumer-owned flows: see [Consumer-owned flows](#consumer-owned-flows-and-the-walk-manifest). Not allowed with `repair`. |
-| Optional `mcp.explore` | DEJA-9. `true` registers the `deja_explore` tool in `deja mcp`. Default `false`: the server is replay only. See [MCP server](#mcp-server). |
+| Optional `mcp.explore` | DEJA-9. Opts in to the `deja_explore` tool in `deja mcp`. Default `false`: the server is replay only. No exploration backend ships yet, so `deja_explore` is not advertised even when this is `true`. See [MCP server](#mcp-server). |
 | Optional `flowsDir` | With `manifest` only. A relative folder inside `workspaceRoot`, outside `.deja/` (default `".maestro/flows/deja"`). Where cold exploration and `deja migrate` write a flow as your own file. |
 
-When a corresponding JSON executable/timeout field is omitted, `DEJA_OPENCLAW` and
-`DEJA_TIMEOUT_MS` supply defaults. `DEJA_MAESTRO` overrides the pinned engine (see [Engine](#engine)). `ANDROID_HOME`/
+When neither `timeoutMs` nor the legacy `maestro.timeoutMs` is set, `DEJA_TIMEOUT_MS` sets the flow
+execution timeout. `verificationTimeoutMs` does not override it, and verification uses the same
+value when `verificationTimeoutMs` is not set. `DEJA_MAESTRO` is rejected (see [Engine](#engine)). `ANDROID_HOME`/
 `ANDROID_SDK_ROOT` and `JAVA_HOME` come from the environment and are not serialized into reports.
+By default a missing `tapOn`, `longPressOn` or `doubleTapOn` target waits the full step timeout, like Maestro (DEJA-88).
+`DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS` (`0` to `30000`) lets a static screen end that wait early after the given time. `swipe` origins keep failing fast.
 The spike also recognizes its more specific repair override; the production config's documented
 budget is `repair.timeBudgetMs`.
 
@@ -238,8 +185,8 @@ refused (exit 2). The CLI also refuses to write it if it would hold a `fixtureCr
   `.deja/manifest.lock` (all stores of one workspace share it), and re-checks the entry it read.
 - **New-build replay** (`staleBuild: "replay-last-verified"`) runs your file at its manifest sha and
   records the new build in history. It never changes the manifest.
-- **Explore writes into your tree.** A new goal (no manifest entry, no old walk) is explored cold,
-  as before. The verified flow is written as a **new** file under `flowsDir` (`<goal>.yaml`, or a
+- **Explore writes into your tree** (prototype behavior; native exploration is not shipped yet, see
+  [Models](#models)). A new goal (no manifest entry, no old walk) is explored cold. The verified flow is written as a **new** file under `flowsDir` (`<goal>.yaml`, or a
   `<goal>/` folder with its layout kept when it runs subflows), and a manifest entry is added.
   Nothing is ever overwritten: a different file at that path stops the save, a flow that holds a
   `fixtureCredentials` value is never written into your tree (the check reads the raw text in its
@@ -637,7 +584,7 @@ another workspace, device or store. Tool names use underscores because the Claud
 | `deja_run` | `goal` | The schema-1 `RunResult` plus `report` (the saved report's paths). Replay only. |
 | `deja_inspect` | `report?` (under `.deja/reports/`, default `latest.json`) | A saved, redacted `RunResult`. |
 | `deja_remember` | `goal`, `flow` (workspace-relative `.yaml` or `.yml`) | The `RunResult`. Saved only on a full pass. |
-| `deja_explore` | `goal` | The `RunResult`. Registered only with `"mcp": { "explore": true }` in the config. Spends model calls. |
+| `deja_explore` | `goal` | The `RunResult`. Advertised only when `"mcp": { "explore": true }` is set **and** an exploration backend is available. None ships yet, so it is not listed today. Spends model calls once it exists. |
 
 What the server will not do, whatever a tool call says:
 
@@ -764,23 +711,21 @@ ignored directory, then run verified cold exploration. Never delete curated file
 `spikes/*/evidence/` as part of cleanup. Only reviewed, secret-free reports, logs, flows, and diffs
 belong in committed evidence.
 
-## Bring your own model
+## Models
 
-Only cold exploration uses a model. Remember, replay and repair work without OpenClaw or any model,
-and replay never needs a provider key. Cold exploration runs through OpenClaw, so any model with an
-OpenAI-compatible chat API and tool calls can be configured in `deja.config.json`:
+Only cold exploration uses a model. `remember`, `run`, `gate` and repair never call a model, and
+replay never needs a provider key.
 
-```json
-{
-  "openClawModel": "cerebras/moonshotai-kimi-k3.1-pro-trial",
-  "openClawBaseUrl": "https://api.cerebras.ai/v1"
-}
-```
+Cold exploration is being rebuilt in Rust (`deja-explore`, DEJA-71 to DEJA-72) and does not ship
+yet, so there is no model setting today. The design is not tied to one model, provider or agent
+framework: action choosers talk to any OpenAI-compatible chat API, and a scripted chooser needs no
+model at all. See [Exploration, AI testing and optimization](PATH_MEMORY_AND_EXPLORATION.md).
 
-`openClawModel` is `provider/model`, and `openClawBaseUrl` must be an `https://` URL. OpenClaw
-reads the provider key from its own settings, so Déjà never stores it. Changing the model only
-changes how a test is first learned. Only Kimi K3.1 Pro on Cerebras has been measured. Other models
-should work but are not tested yet.
+The retired TypeScript prototype explored through OpenClaw with Kimi K3.1 Pro on Cerebras, set by
+`openClawModel` and `openClawBaseUrl`. That was the hackathon setup, not a requirement. The Rust CLI
+ignores those two keys and rejects an `openClaw` section. Every measured exploration result so far
+comes from that prototype, for example the runs in `demo/live-evidence/` and the cold-run samples in
+`spikes/001-android-deja/evidence/`.
 
 ## Safety rules
 
@@ -814,12 +759,16 @@ take and two complete 58-second decode/evidence rehearsals. Regenerate with
 
 ## Tech stack
 
-- Bun and TypeScript
-- OpenClaw
-- Kimi K3.1 Pro on Cerebras (`moonshotai-kimi-k3.1-pro-trial`)
-- Maestro 2.12, installed by the host (Déjà does not install or manage it yet)
-- MCP SDK
-- React viewer (read-only, optional)
+- Rust 1.89+ (edition 2024), one standalone binary with no JVM, Node, Bun or Maestro install
+- A native `maestro/v1` interpreter (`deja-flow`)
+- iOS Simulator driver with an embedded Swift XCTest runner and a Chromium driver over the Chrome
+  DevTools Protocol. An Android driver over `adb` is scaffolded but not wired into the CLI yet
+  (DEJA-66)
+- SQLite through `rusqlite` (bundled), `rustls` only
+- A local stdio MCP server (`deja mcp`)
+- No fixed model or provider (see [Models](#models))
+
+The retired TypeScript prototype used Bun, OpenClaw, Kimi K3.1 Pro on Cerebras and Maestro 2.12.
 
 Déjà was formerly called WalkCache.
 

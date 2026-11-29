@@ -11,17 +11,18 @@ use deja_core::{
 };
 use deja_flow::{
     ActAction, ActOutcome, ActPayload, BatchJunitAttemptSummary, BatchJunitCase,
-    BatchJunitCaseStatus, ClassificationInput, CompiledSelector, DEFAULT_HOLD_SCROLL_MS,
-    DriverCapabilities, DriverCapability, DriverCrashSignal, DriverError, DriverFuture, EnvStack,
-    FailedStepContext, FailureClassifier, FlowExecutionConfig, FlowExecutor, FlowParseError,
-    KeyPress, LaunchOptions, MAX_INTERPOLATED_BYTES, ObservationSource, OpenLinkOptions,
-    PlatformDriver, PointSpec, Selector, SelectorError, StepFailureKind, SwipeParams,
-    SynthesizedAttemptsJunitInput, SynthesizedJunitInput, UiHierarchy, UiNode, UiPoint, UiRect,
-    UiSize, VisibleContext, WaitSelectorOutcome, WaitSelectorRequest, build_visible_context,
-    count_assertions_in_closure, count_assertions_in_flow_yaml, hash_hierarchy_nodes,
-    merge_junit_suites, parse_flow, prepare_junit, redact_junit, redact_junit_with_redactors,
-    reports_failure, synthesized_attempts_junit, synthesized_batch_junit, synthesized_junit,
-    wait_local, write_errored_junit,
+    BatchJunitCaseStatus, ClassificationInput, CompiledSelector, DEFAULT_ACTION_FAIL_FAST_MIN_WAIT,
+    DEFAULT_HOLD_SCROLL_MS, DriverCapabilities, DriverCapability, DriverCrashSignal, DriverError,
+    DriverFuture, EnvStack, FailedStepContext, FailureClassifier, FlowExecutionConfig,
+    FlowExecutor, FlowParseError, KeyPress, LaunchOptions, MAX_INTERPOLATED_BYTES,
+    ObservationSource, OpenLinkOptions, PlatformDriver, PointSpec, Selector, SelectorError,
+    StepFailureKind, SwipeParams, SynthesizedAttemptsJunitInput, SynthesizedJunitInput,
+    UiHierarchy, UiNode, UiPoint, UiRect, UiSize, VisibleContext, WaitSelectorOutcome,
+    WaitSelectorRequest, build_visible_context, count_assertions_in_closure,
+    count_assertions_in_flow_yaml, hash_hierarchy_nodes, merge_junit_suites, parse_flow,
+    prepare_junit, redact_junit, redact_junit_with_redactors, reports_failure,
+    synthesized_attempts_junit, synthesized_batch_junit, synthesized_junit, wait_local,
+    write_errored_junit,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -3015,6 +3016,7 @@ async fn round1_action_settled_fail_fast_vs_explicit_wait_timeout() {
     let mut cfg = FlowExecutionConfig::new(ws.path().to_path_buf());
     cfg.default_step_timeout = Duration::from_secs(5);
     cfg.action_fail_fast_settle_polls = Some(3);
+    cfg.action_fail_fast_min_wait = Duration::ZERO;
     let started_tap = Instant::now();
     let tap_out = FlowExecutor::new(cfg.clone())
         .execute_yaml(
@@ -3080,6 +3082,180 @@ async fn round1_action_settled_fail_fast_vs_explicit_wait_timeout() {
         started_trunc.elapsed() >= Duration::from_millis(130),
         "truncated screen must not fail fast early: {:?}",
         started_trunc.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn deja88_tap_waits_for_late_element_on_static_screen() {
+    // DEJA-88: right after launch the screen can look static (identical hashes) while a late
+    // element such as an iOS tab bar has not reached the accessibility tree yet. Settled
+    // fail-fast must not end the wait before `action_fail_fast_min_wait`.
+    let ws = TempDir::new("deja88-late-element");
+    let before = hierarchy_of(vec![node(
+        0,
+        None,
+        "screen.today",
+        "Today",
+        UiRect::new(0.0, 0.0, 390.0, 700.0),
+    )]);
+    let after = hierarchy_of(vec![
+        node(
+            0,
+            None,
+            "screen.today",
+            "Today",
+            UiRect::new(0.0, 0.0, 390.0, 700.0),
+        ),
+        node(
+            1,
+            None,
+            "tab.feed",
+            "Feed",
+            UiRect::new(130.0, 760.0, 130.0, 50.0),
+        ),
+    ]);
+    let yaml = "appId: dev.deja.checkout\n---\n- tapOn:\n    id: tab.feed\n";
+
+    let late_driver = |static_polls: usize| {
+        let driver = MockDriver::full();
+        for _ in 0..static_polls {
+            driver.push_hierarchy(before.clone());
+        }
+        driver.set_screen(after.clone());
+        driver
+    };
+
+    // Default config: six identical target-less polls, then the tab appears -> tap succeeds.
+    let driver = late_driver(6);
+    let cfg = FlowExecutionConfig::new(ws.path().to_path_buf());
+    assert_eq!(
+        cfg.action_fail_fast_min_wait,
+        DEFAULT_ACTION_FAIL_FAST_MIN_WAIT
+    );
+    let out = FlowExecutor::new(cfg.clone())
+        .execute_yaml(&driver, yaml, &CancellationToken::new())
+        .await;
+    assert!(out.passed, "{:#?}", out.failed_step);
+    assert!(
+        driver
+            .state
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .any(|e| matches!(e, DriverEvent::Tap(..))),
+        "tap must be dispatched once the late element appears"
+    );
+
+    // Without the floor the same screen sequence fails fast before the tab appears.
+    let mut no_floor = cfg;
+    no_floor.action_fail_fast_min_wait = Duration::ZERO;
+    let out_fast = FlowExecutor::new(no_floor)
+        .execute_yaml(&late_driver(6), yaml, &CancellationToken::new())
+        .await;
+    assert!(!out_fast.passed);
+    assert_eq!(
+        out_fast.failure.as_ref().map(|f| f.category),
+        Some(FailureCategory::Selector)
+    );
+}
+
+#[tokio::test]
+async fn deja88_tap_waits_full_step_timeout_for_target_appearing_after_three_seconds() {
+    // DEJA-88 round 2: a target that first appears between 3 s and the 5 s step timeout must still
+    // be tapped by default, even though the screen looked static for several seconds.
+    let ws = TempDir::new("deja88-late-4s");
+    let before = hierarchy_of(vec![node(
+        0,
+        None,
+        "screen.today",
+        "Today",
+        UiRect::new(0.0, 0.0, 390.0, 700.0),
+    )]);
+    let after = hierarchy_of(vec![
+        node(
+            0,
+            None,
+            "screen.today",
+            "Today",
+            UiRect::new(0.0, 0.0, 390.0, 700.0),
+        ),
+        node(
+            1,
+            None,
+            "tab.feed",
+            "Feed",
+            UiRect::new(130.0, 760.0, 130.0, 50.0),
+        ),
+    ]);
+    let driver = MockDriver::full();
+    {
+        let mut st = driver.state.lock().unwrap();
+        // Eight static reads of 300 ms each plus poll gaps: the target first shows up about
+        // 3.6 s into the 5 s step, after the screen looked static for over 3 s.
+        for _ in 0..8 {
+            st.hierarchy_delays.push_back(Duration::from_millis(300));
+        }
+        st.hierarchy_delay = Some(Duration::ZERO);
+    }
+    for _ in 0..8 {
+        driver.push_hierarchy(before.clone());
+    }
+    driver.set_screen(after);
+
+    let mut cfg = FlowExecutionConfig::new(ws.path().to_path_buf());
+    cfg.default_step_timeout = Duration::from_secs(5);
+    let started = Instant::now();
+    let out = FlowExecutor::new(cfg)
+        .execute_yaml(
+            &driver,
+            "appId: dev.deja.checkout\n---\n- tapOn:\n    id: tab.feed\n",
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(out.passed, "{:#?}", out.failed_step);
+    assert!(
+        started.elapsed() >= Duration::from_millis(3_000),
+        "target appeared late; the run should reflect that: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn deja88_swipe_from_missing_origin_keeps_settled_fail_fast() {
+    // DEJA-88 round 3: the tap grace period must not change `swipe.from` lookups, which keep
+    // failing fast with `SelectorNotFound` and visible context on a static screen.
+    let ws = TempDir::new("deja88-swipe-fail-fast");
+    let driver = MockDriver::full();
+    driver.set_screen(hierarchy_of(vec![node(
+        0,
+        None,
+        "home",
+        "Home",
+        UiRect::new(0.0, 0.0, 390.0, 844.0),
+    )]));
+    let mut cfg = FlowExecutionConfig::new(ws.path().to_path_buf());
+    cfg.default_step_timeout = Duration::from_secs(5);
+    let started = Instant::now();
+    let out = FlowExecutor::new(cfg)
+        .execute_yaml(
+            &driver,
+            "appId: dev.deja.checkout\n---\n- swipe:\n    from:\n      id: missing_origin\n    direction: UP\n",
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(!out.passed);
+    assert_eq!(
+        out.failure.as_ref().map(|f| f.category),
+        Some(FailureCategory::Selector)
+    );
+    let failed = out.failed_step.as_ref().expect("failed step");
+    assert_eq!(failed.kind, StepFailureKind::SelectorNotFound);
+    assert!(failed.visible_context.is_some());
+    assert!(
+        started.elapsed() < Duration::from_millis(1_500),
+        "missing swipe origin should still fail fast, took {:?}",
+        started.elapsed()
     );
 }
 

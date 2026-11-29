@@ -5,6 +5,11 @@ in the Linear team DEJA (open work is DEJA-18 to DEJA-23) links real run evidenc
 names below are historical. They are finished repo tickets (see git history): WALK-016 is the
 retrieval work, WALK-017 is `route-graph.ts` and WALK-018 is `subflow.ts`.
 
+> **Prototype note:** this proposal was written for the retired TypeScript prototype, where the only
+> explorer used OpenClaw with Kimi. Its references to OpenClaw, Kimi, `packages/`
+> and Bun describe that prototype. The Rust CLI does not use OpenClaw and is not tied to any
+> model; see [Models](REFERENCE.md#models).
+
 ## 0. Scope
 
 Déjà is a generic SDK with three goals:
@@ -549,7 +554,7 @@ for retrieval:
 
 ```ts
 export interface ActionChooser {
-  readonly id: string           // 'scripted', 'openai-compatible:<model>', 'openclaw:<model>'
+  readonly id: string           // 'scripted', 'openai-compatible:<model>'
   pick(q: { goal: string; screen: ScreenSummary; actions: OfferedAction[] }):
     Promise<{ index: number } | { none: true }>
   isGoalScreen(q: { goal: string; screen: ScreenSummary }): Promise<boolean | 'unsure'>
@@ -978,7 +983,7 @@ factories after, so a warm hit builds no explorer, driver or chooser.
 | `@deja-run/store-local`, `@deja-run/store-sqlite` | `LocalPathStore`, `SQLitePathStore` |
 | `@deja-run/store-conformance` | `runPathStoreContractTests` |
 | `@deja-run/repair` | `GraphStepRepairer implements SelectorRepairer` |
-| `@deja-run/explorer-openclaw` | Unchanged, the existing Android option |
+| `@deja-run/explorer-openclaw` | Retired with the TypeScript prototype; not carried into Rust |
 
 ### 13.1 What DEJA-18 must measure before DEJA-19 starts
 
@@ -1092,7 +1097,8 @@ Decided by the owner on 2026-11-22:
 2. **Auto-merge** is off by default. When on, only `repair`, `subflow-extraction` and `dedup` can
    apply on their own, above an owner-set threshold, inside `.deja` only. `gap-id` always needs a person.
 3. **YAML parser:** the `yaml` npm package is approved, so parsing works on Node and Bun alike.
-4. **Chooser transport:** any OpenAI-compatible chat API with JSON output. OpenClaw stays for Android.
+4. **Chooser transport:** any OpenAI-compatible chat API with JSON output, on every platform. OpenClaw was
+   retired with the TypeScript prototype.
 5. **Platform order:** iOS is first-class for now. Android comes second, web third.
 
 Decided as defaults (the owner can override):

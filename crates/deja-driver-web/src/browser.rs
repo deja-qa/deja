@@ -649,7 +649,7 @@ impl ManagedBrowser {
     async fn terminate_process_group_async(&mut self) {
         #[cfg(unix)]
         if let Some(pgid) = self.pgid.and_then(safe_pgid) {
-            signal_process_group_sync(pgid, "-TERM");
+            signal_process_group_sync(pgid, "TERM");
             for _ in 0..25 {
                 let leader_done = self.child.try_wait().ok().flatten().is_some();
                 if leader_done && !process_group_alive_sync(pgid) {
@@ -657,7 +657,7 @@ impl ManagedBrowser {
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            signal_process_group_sync(pgid, "-KILL");
+            signal_process_group_sync(pgid, "KILL");
         }
 
         let _ = self.child.start_kill();
@@ -690,7 +690,7 @@ impl Drop for ManagedBrowser {
         if let Some(pgid) = self.pgid.and_then(safe_pgid)
             && (!leader_reaped || process_group_alive_sync(pgid))
         {
-            signal_process_group_sync(pgid, "-TERM");
+            signal_process_group_sync(pgid, "TERM");
             for _ in 0..8 {
                 if !leader_reaped && self.child.try_wait().ok().flatten().is_some() {
                     leader_reaped = true;
@@ -701,7 +701,7 @@ impl Drop for ManagedBrowser {
                 std::thread::sleep(Duration::from_millis(25));
             }
             if !leader_reaped || process_group_alive_sync(pgid) {
-                signal_process_group_sync(pgid, "-KILL");
+                signal_process_group_sync(pgid, "KILL");
             }
         }
         if !leader_reaped {
@@ -723,13 +723,25 @@ pub(crate) fn safe_pgid(pgid: u32) -> Option<u32> {
     Some(pgid)
 }
 
+/// Arguments for `/bin/kill` that signal process group `pgid`, portable to procps-ng (Linux) and
+/// BSD (macOS) `kill`. The `--` is required: procps-ng 3.3.x parses a bare `-<pgid>` after a signal
+/// flag as an option and signals process group 0, which is Déjà's own group (DEJA-70).
+pub(crate) fn kill_group_args(signal: &str, pgid: u32) -> [String; 4] {
+    [
+        "-s".to_string(),
+        signal.to_string(),
+        "--".to_string(),
+        format!("-{pgid}"),
+    ]
+}
+
 #[cfg(unix)]
-fn signal_process_group_sync(pgid: u32, sig_flag: &str) {
+pub(crate) fn signal_process_group_sync(pgid: u32, signal: &str) {
     let Some(pgid) = safe_pgid(pgid) else {
         return;
     };
     let _ = std::process::Command::new("/bin/kill")
-        .args([sig_flag, &format!("-{pgid}")])
+        .args(kill_group_args(signal, pgid))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -737,12 +749,12 @@ fn signal_process_group_sync(pgid: u32, sig_flag: &str) {
 }
 
 #[cfg(unix)]
-fn process_group_alive_sync(pgid: u32) -> bool {
+pub(crate) fn process_group_alive_sync(pgid: u32) -> bool {
     let Some(pgid) = safe_pgid(pgid) else {
         return false;
     };
     std::process::Command::new("/bin/kill")
-        .args(["-0", &format!("-{pgid}")])
+        .args(kill_group_args("0", pgid))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

@@ -176,6 +176,7 @@ pub async fn run(
         verification_timeout_ms: config.verification_timeout_ms,
         retries: config.retries,
         crash_report_grace_ms: config.crash_report_grace_ms,
+        action_fail_fast_min_wait_ms: config.action_fail_fast_min_wait_ms,
         crash_report_dir: config.crash_report_directory.clone(),
         disable_animations: config.disable_animations,
         stale_build: config.stale_build,

@@ -65,6 +65,13 @@ pub const DEFAULT_HOLD_SCROLL_MS: u64 = 150;
 /// action selector (`tapOn`/`longPressOn`/`doubleTapOn`) fails fast.
 pub const DEFAULT_ACTION_FAIL_FAST_SETTLE_POLLS: usize = 3;
 
+/// Default minimum time a missing action selector keeps polling before settled fail-fast may
+/// end the wait (DEJA-88): `Duration::MAX`, so a target that has never appeared waits the full
+/// step timeout, like Maestro. Late elements such as an iOS tab bar right after `launchApp` can
+/// enter the accessibility tree long after the screen already looks static. Callers that prefer
+/// early failure on a static screen set a finite value (`DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS`).
+pub const DEFAULT_ACTION_FAIL_FAST_MIN_WAIT: Duration = Duration::MAX;
+
 /// Errors emitted internally during interpolation, confinement, or execution limits.
 #[derive(Debug, Error)]
 pub enum FlowExecutionError {
@@ -257,6 +264,10 @@ pub struct FlowExecutionConfig {
     /// Explicit waits (`extendedWaitUntil`, `assertVisible`, `assertNotVisible`) ignore this and
     /// always wait up to their timeout.
     pub action_fail_fast_settle_polls: Option<usize>,
+    /// Minimum time a missing action selector keeps polling before settled fail-fast applies.
+    /// The step timeout always ends the wait first when it is shorter. Defaults to the full step
+    /// timeout; see [`DEFAULT_ACTION_FAIL_FAST_MIN_WAIT`].
+    pub action_fail_fast_min_wait: Duration,
     pub include_system_ui: bool,
     pub redactor: Redactor,
     pub provider_redactor: ProviderKeyRedactor,
@@ -288,6 +299,7 @@ impl FlowExecutionConfig {
             default_animation_timeout: DEFAULT_ANIMATION_TIMEOUT,
             flow_timeout: None,
             action_fail_fast_settle_polls: Some(DEFAULT_ACTION_FAIL_FAST_SETTLE_POLLS),
+            action_fail_fast_min_wait: DEFAULT_ACTION_FAIL_FAST_MIN_WAIT,
             include_system_ui: false,
             redactor: create_redactor(&ws_str, None, &[]),
             provider_redactor: provider_key_redactor(std::iter::empty::<(&str, &str)>()),
@@ -1732,6 +1744,7 @@ impl FlowExecutor {
             false,
             timeout,
             fail_fast_on_settle_polls,
+            Duration::ZERO,
             state,
             cancel,
         )
@@ -1748,6 +1761,7 @@ impl FlowExecutor {
         require_hittable: bool,
         timeout: Duration,
         fail_fast_on_settle_polls: Option<usize>,
+        fail_fast_min_wait: Duration,
         state: &mut RuntimeState,
         cancel: &CancellationToken,
     ) -> Result<crate::driver::WaitSelectorOutcome, DriverError> {
@@ -1759,6 +1773,7 @@ impl FlowExecutor {
             wait_stable: false,
             stable_polls: 2,
             fail_fast_on_settle_polls,
+            fail_fast_min_wait,
             timeout,
             include_system_ui: self.config.include_system_ui,
             return_hierarchy: true,
@@ -1918,6 +1933,8 @@ impl FlowExecutor {
                     require_hittable,
                     self.config.default_step_timeout,
                     self.config.action_fail_fast_settle_polls,
+                    // DEJA-88: only tap lookups wait for late targets; swipe keeps fail-fast.
+                    self.config.action_fail_fast_min_wait,
                     state,
                     cancel,
                 )

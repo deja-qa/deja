@@ -940,6 +940,7 @@ async fn execute_single_closure_attempt(
     exec_cfg.app_id_override = Some(config.app_id.clone());
     exec_cfg.env = config.env.clone();
     exec_cfg.flow_timeout = Some(Duration::from_millis(timeout_ms));
+    apply_action_fail_fast_min_wait(&mut exec_cfg, config.action_fail_fast_min_wait_ms);
     exec_cfg.redactor = redaction.redactor.clone();
     exec_cfg.provider_redactor = redaction.provider.clone();
     exec_cfg.screenshot_dir = Some(attempt_screenshots_dir);
@@ -3644,6 +3645,7 @@ async fn handle_deja_exec_batch(
     exec_cfg.app_id_override = Some(ctx.config.app_id.clone());
     exec_cfg.env = ctx.config.env.clone();
     exec_cfg.flow_timeout = Some(Duration::from_millis(timeout_ms));
+    apply_action_fail_fast_min_wait(&mut exec_cfg, ctx.config.action_fail_fast_min_wait_ms);
     exec_cfg.redactor = ctx.redaction.redactor.clone();
     exec_cfg.provider_redactor = ctx.redaction.provider.clone();
     exec_cfg.screenshot_dir = Some(attempt_screenshots_dir);
@@ -4588,4 +4590,29 @@ fn handle_deja_explore(ctx: &ToolContext, raw_args: Value) -> ToolDispatchResult
         "UNSUPPORTED_PHASE",
         "Graph exploration lands in DEJA-71",
     ))
+}
+
+/// Applies the CLI-validated `DEJA_ACTION_FAIL_FAST_MIN_WAIT_MS` override (DEJA-88) so MCP flow
+/// runs wait for late action targets exactly like `deja run`.
+fn apply_action_fail_fast_min_wait(exec_cfg: &mut FlowExecutionConfig, override_ms: Option<u64>) {
+    if let Some(ms) = override_ms {
+        exec_cfg.action_fail_fast_min_wait = Duration::from_millis(ms.min(30_000));
+    }
+}
+
+#[cfg(test)]
+mod deja88_tests {
+    use super::*;
+
+    #[test]
+    fn action_fail_fast_min_wait_override_applies_to_flow_config() {
+        let mut cfg = FlowExecutionConfig::new(std::path::PathBuf::from("."));
+        let default = cfg.action_fail_fast_min_wait;
+        apply_action_fail_fast_min_wait(&mut cfg, None);
+        assert_eq!(cfg.action_fail_fast_min_wait, default);
+        apply_action_fail_fast_min_wait(&mut cfg, Some(5_000));
+        assert_eq!(cfg.action_fail_fast_min_wait, Duration::from_millis(5_000));
+        apply_action_fail_fast_min_wait(&mut cfg, Some(0));
+        assert_eq!(cfg.action_fail_fast_min_wait, Duration::ZERO);
+    }
 }

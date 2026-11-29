@@ -10,8 +10,8 @@ create a GitHub release on your own. Everything below describes the steps for wh
 
 | File | Platform |
 | --- | --- |
-| `deja-<version>-darwin-arm64` | macOS on Apple silicon (built and smoke-checked on `macos-14`) |
-| `deja-<version>-linux-x64` | Linux x86-64, `glibc >= 2.35` baseline (built and smoke-checked on `ubuntu-22.04`; static `musl` evaluation tracked in `DEJA-70`) |
+| `deja-<version>-darwin-arm64` | macOS on Apple silicon (built and smoke-checked on `macos-latest`) |
+| `deja-<version>-linux-x64` | Linux x86-64, `glibc >= 2.35` baseline (built and smoke-checked on `ubuntu-22.04`; the smoke test fails if the binary needs a newer glibc) |
 | `SHA256SUMS` | SHA-256 checksum of each binary above |
 
 ## Cut a release (only when Sean asks)
@@ -27,23 +27,36 @@ create a GitHub release on your own. Everything below describes the steps for wh
 3. The [Release workflow](../.github/workflows/release.yml) runs on the tag push (or on manual
    dispatch with the tag name). A `resolve` job pins the tag to one commit on `main` and verifies
    `Cargo.toml`, both platform builds check out that exact SHA, run
-   `deja-repo-check --require-clean --check-chart`, and build the native binaries. Regular releases
-   stay explicitly fail-closed until `DEJA-65` and `DEJA-70` replace the release gate with an
-   end-to-end deterministic clean-PATH behavioral smoke test (`remember` + warm `run` + `gate` +
-   `deja-summary v=1`), after which the workflow re-verifies the tag did not move, computes
-   `SHA256SUMS`, and creates a **draft** GitHub release.
+   `deja-repo-check --require-clean --check-chart`, and build the native binaries. Each binary then
+   runs [`scripts/release-smoke.sh`](../scripts/release-smoke.sh), the clean-PATH behavioral smoke
+   test (see below). Only when both pass does the workflow re-verify that the tag did not move,
+   compute `SHA256SUMS`, and create a **draft** GitHub release.
 4. Open the draft, verify the files and `SHA256SUMS`, then publish it by hand.
 
 The workflow runs only on a pushed `v*` tag or manual dispatch, never on pull requests or pushes to
 `main`. Only the `release` job has `contents: write`.
 
+## Release smoke test
+
+`scripts/release-smoke.sh <binary>` runs the built binary with `env -i PATH=/usr/bin:/bin` (no
+Bun, Node, Java, Maestro or Cargo) against the deterministic Web checkout fixture in
+`spikes/002-web-deja`, served on `127.0.0.1` by the fixture's stdlib Python server in headless
+Chromium. It checks:
+
+- binary size (at most 60 MiB) and `--version` startup time (at most 1.5 s); `--help`; `guide`
+- on Linux, that no symbol needs a glibc newer than 2.35
+- `doctor --json`; `remember` (cold verify, `outcome=remembered`); `manifest check`
+- a warm `run` with `outcome=passed cache=hit model_calls=0` in `deja-summary v=1`
+- `list`, `inspect`, `gate` on the exact build, and `gate` refusing after the build changes
+
+The [Release smoke workflow](../.github/workflows/release-smoke.yml) runs the same test on pull
+requests that touch the release path, so the gate is proven before any tag exists.
+
 ## Build and check locally
 
 ```sh
 cargo build --locked --release --bin deja
-env -i PATH=/usr/bin:/bin HOME="$HOME" target/release/deja --version
-env -i PATH=/usr/bin:/bin HOME="$HOME" target/release/deja --help
-env -i PATH=/usr/bin:/bin HOME="$HOME" target/release/deja guide
+scripts/release-smoke.sh target/release/deja   # needs Chromium/Chrome and /usr/bin/python3
 cargo run --locked --offline --bin deja-repo-check -- --require-clean --check-chart
 ```
 
