@@ -818,6 +818,10 @@ pub enum ServerMessage {
         capabilities: Vec<DriverCapability>,
         session_key: String,
         warm_hit: bool,
+        /// `true` when this daemon understands the checkpoint driver ops. Older daemons omit
+        /// it, so clients never send them an op they cannot decode.
+        #[serde(default)]
+        checkpoints: bool,
     },
     FactoryError(WireFactoryError),
     RpcResult {
@@ -918,6 +922,15 @@ mod tests {
             env.get("PATH").map(String::as_str),
             Some("/wt/caller-b/bin:/usr/bin:/wt/caller-b/node_modules/.bin")
         );
+    }
+
+    #[test]
+    fn lease_acquired_from_an_older_daemon_reports_no_checkpoint_support() {
+        let old = r#"{"type":"leaseAcquired","lease_id":7,"platform":"ios","capabilities":[],"session_key":"k","warm_hit":true}"#;
+        match serde_json::from_str::<ServerMessage>(old).expect("decode older daemon reply") {
+            ServerMessage::LeaseAcquired { checkpoints, .. } => assert!(!checkpoints),
+            other => panic!("unexpected message: {other:?}"),
+        }
     }
 
     #[test]

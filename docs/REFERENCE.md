@@ -420,6 +420,15 @@ Checkpoints change speed, never outcomes:
 - A prefix whose relaunch lands on a different screen (for example a session kept in the keychain,
   which is not saved) is remembered as not checkpointable and always replays cold.
 - `--verify` and `deja remember` always replay cold.
+- A hit skips the prefix's own steps and assertions. They passed cold on this exact build when the
+  checkpoint was created, so a checkpoint never hides a change in your app. It can hide a change
+  outside it, such as a sign-in backend that broke after the checkpoint was saved; replay cold
+  (without `--checkpoints`) when the prefix itself is under test.
+- A failure after restoring reruns the whole flow cold. Flows whose later steps make server-side
+  writes that cannot be repeated should not use `--checkpoints` yet.
+- Checkpoints are stored owner-only (`0700`), since they hold real app data such as sessions.
+- Verification compares element types, identifiers, labels, values, and enabled, checked, and
+  selected state, and waits up to 10 s for splash or loading screens to pass.
 
 Not covered yet: Android and Web, `deja mcp`, flows with `onFlowStart`, and a `runFlow` with `when`
 or `optional`. Human output prints one `Checkpoint ...` line on stderr. Reports and `deja-summary`

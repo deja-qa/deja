@@ -676,6 +676,10 @@ impl FlowExecutor {
                     fallback_reason = Some(reason.clone());
                     Some(AttemptMode::Off)
                 }
+                (Some(AttemptAbort::OutOfTime), _) => {
+                    fallback_reason = Some("checkpoint work ran into the flow timeout".to_string());
+                    Some(AttemptMode::Off)
+                }
                 (None, AttemptMode::Off) => {
                     if outcome.passed && suspect_key.is_some() {
                         invalidate(&suspect_key);
@@ -1569,17 +1573,11 @@ impl FlowExecutor {
         })
     }
 
-    fn checkpoint_cancelled(&self, state: &RuntimeState) -> Box<FailedStepContext> {
-        Box::new(FailedStepContext {
-            step_index: state.step_counter,
-            command: "checkpoint".to_string(),
-            label: "Checkpoint".to_string(),
-            kind: StepFailureKind::Cancelled,
-            message: "flow execution cancelled".to_string(),
-            failed_app_id: None,
-            visible_context: None,
-            crash_signal: None,
-        })
+    /// Cancellation inside checkpoint work. When the flow timeout (not the caller) fired, the
+    /// extra checkpoint work may be what used up the budget, so the attempt is replayed cold
+    /// with a fresh timeout; a caller cancellation still ends the run as cancelled.
+    fn checkpoint_cancelled(&self, state: &mut RuntimeState) -> Box<FailedStepContext> {
+        self.checkpoint_abort(state, AttemptAbort::OutOfTime)
     }
 
     /// Verifies a restored checkpoint, or snapshots and verifies a new one after the prefix.
@@ -1664,7 +1662,8 @@ impl FlowExecutor {
                 {
                     CheckpointStore::discard(&staging);
                     if cancel.is_cancelled() {
-                        return Err(err);
+                        drop(err);
+                        return Err(self.checkpoint_cancelled(state));
                     }
                     let reason = self.scrub(&format!(
                         "relaunching after the snapshot failed: {}",

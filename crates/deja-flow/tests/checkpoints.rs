@@ -194,6 +194,7 @@ impl PlatformDriver for AppModel {
             if opts.clear_state {
                 m.logged_in = false;
                 m.restored = false;
+                m.loading_left = 0;
                 m.clean_launches += 1;
             } else {
                 m.relaunches += 1;
@@ -404,6 +405,15 @@ impl Fixture {
     }
 
     async fn run(&self, driver: &AppModel, checkpoints: bool) -> FlowExecutionOutcome {
+        self.run_with(driver, checkpoints, |_| {}).await
+    }
+
+    async fn run_with(
+        &self,
+        driver: &AppModel,
+        checkpoints: bool,
+        tweak: impl FnOnce(&mut FlowExecutionConfig),
+    ) -> FlowExecutionOutcome {
         let mut config = FlowExecutionConfig::new(self.ws.0.clone());
         config.default_step_timeout = Duration::from_millis(800);
         if checkpoints {
@@ -414,6 +424,7 @@ impl Fixture {
             settings.verify_wait = Duration::from_millis(1500);
             config.checkpoints = Some(settings);
         }
+        tweak(&mut config);
         FlowExecutor::new(config)
             .execute_file(
                 driver,
@@ -684,5 +695,34 @@ async fn a_genuinely_failing_flow_keeps_the_shared_checkpoint() {
         status(&next),
         CheckpointStatus::Hit,
         "a genuine failure must not delete the shared checkpoint"
+    );
+}
+
+#[tokio::test]
+async fn a_flow_timeout_during_checkpoint_work_replays_cold() {
+    let fx = Fixture::new(ROOT_LAUNCH_THEN_RUN, LOGIN_PLAIN);
+    let driver = AppModel::new();
+    // The relaunch never reaches the recorded screen, so creation waits until the flow
+    // timeout fires inside checkpoint work.
+    driver.with(|m| m.loading_polls_after_relaunch = usize::MAX);
+    let outcome = fx
+        .run_with(&driver, true, |cfg| {
+            cfg.flow_timeout = Some(Duration::from_millis(700));
+        })
+        .await;
+    assert!(
+        outcome.passed,
+        "the cold replay decides: {:?}",
+        outcome.failed_step
+    );
+    assert_eq!(status(&outcome), CheckpointStatus::Replayed);
+    assert!(
+        outcome
+            .checkpoint
+            .as_ref()
+            .and_then(|c| c.reason.as_deref())
+            .is_some_and(|r| r.contains("timeout")),
+        "{:?}",
+        outcome.checkpoint
     );
 }

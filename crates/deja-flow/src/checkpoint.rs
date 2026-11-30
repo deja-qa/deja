@@ -22,6 +22,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use deja_core::FlowReferenceKind;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -97,6 +98,8 @@ pub(crate) enum AttemptAbort {
     VerifyMismatch,
     /// Checkpoint creation changed app state in a way that differs from a cold run.
     CreateFailed(String),
+    /// The flow timeout fired during checkpoint work; replay cold with a fresh timeout.
+    OutOfTime,
 }
 
 /// Per-attempt checkpoint bookkeeping returned with the attempt outcome.
@@ -304,19 +307,32 @@ fn hex(bytes: &[u8]) -> String {
 /// Stable signature of what a screen shows, used to verify that a relaunch on saved state lands
 /// where the prefix ended.
 ///
-/// Only elements with an identifier or label count, in tree order, by type, identifier, and
-/// label. Geometry, focus, values, and empty container nodes are ignored: a dismissed keyboard
-/// can leave empty windows behind, and a relaunch never restores focus.
+/// Only elements with an identifier or label count, in tree order, by type, identifier, label,
+/// value, and enabled/checked/selected state, since selectors and assertions can depend on
+/// those. Geometry, focus, and empty container nodes are ignored: a dismissed keyboard can
+/// leave empty windows behind, and a relaunch never restores focus.
 pub(crate) fn screen_signature(hierarchy: &UiHierarchy) -> String {
     let mut hasher = Sha256::new();
     for node in &hierarchy.nodes {
         if node.identifier.is_empty() && node.label.is_empty() {
             continue;
         }
-        for part in [&node.element_type, &node.identifier, &node.label] {
+        let value = node.value.as_deref().unwrap_or("");
+        for part in [
+            node.element_type.as_str(),
+            node.identifier.as_str(),
+            node.label.as_str(),
+            value,
+        ] {
             hasher.update((part.len() as u64).to_le_bytes());
             hasher.update(part.as_bytes());
         }
+        hasher.update([
+            u8::from(node.value.is_some()),
+            u8::from(node.enabled),
+            u8::from(node.checked),
+            u8::from(node.selected),
+        ]);
     }
     hex(&hasher.finalize())
 }
@@ -328,9 +344,11 @@ pub(crate) fn snapshot_subflow_files(
     start: &str,
 ) -> Result<BTreeMap<String, String>, String> {
     let mut out = BTreeMap::new();
-    let mut queue = vec![start.to_string()];
+    // Traverse by reference kind (like the closure collector), never by file extension: a
+    // `runFlow: setup` without `.yaml` is still a flow whose own references matter.
+    let mut queue = vec![(start.to_string(), FlowReferenceKind::Flow)];
     let mut seen = BTreeSet::new();
-    while let Some(rel) = queue.pop() {
+    while let Some((rel, kind)) = queue.pop() {
         if !seen.insert(rel.clone()) {
             continue;
         }
@@ -338,8 +356,7 @@ pub(crate) fn snapshot_subflow_files(
             .get(&rel)
             .ok_or_else(|| format!("{rel} is missing from the closure snapshot"))?;
         out.insert(rel.clone(), sha256_hex(bytes));
-        let is_yaml = rel.ends_with(".yaml") || rel.ends_with(".yml");
-        if !is_yaml {
+        if kind != FlowReferenceKind::Flow {
             continue;
         }
         let text = String::from_utf8_lossy(bytes);
@@ -348,7 +365,7 @@ pub(crate) fn snapshot_subflow_files(
         for reference in refs {
             let joined = normalize_rel(&parent.join(&reference.path))
                 .ok_or_else(|| format!("reference escapes the workspace: {}", reference.path))?;
-            queue.push(joined);
+            queue.push((joined, reference.kind));
         }
     }
     Ok(out)
@@ -425,12 +442,15 @@ impl CheckpointStore {
         if !dir.is_absolute() {
             return Err("checkpoint directory must be absolute".to_string());
         }
-        fs::create_dir_all(dir).map_err(|err| format!("cannot create checkpoint dir: {err}"))?;
+        create_private_dir_all(dir)
+            .map_err(|err| format!("cannot create checkpoint dir: {err}"))?;
         let meta = fs::symlink_metadata(dir)
             .map_err(|err| format!("cannot stat checkpoint dir: {err}"))?;
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err("checkpoint dir is not a real directory".to_string());
         }
+        // Snapshots hold real app data (sessions, databases), so only the owner may read them.
+        ensure_owner_only(dir, &meta)?;
         Ok(Self {
             dir: dir.to_path_buf(),
         })
@@ -474,7 +494,9 @@ impl CheckpointStore {
     /// Fresh private staging directory for a new entry (not yet visible to lookups).
     pub fn staging(&self, key: &str) -> Result<PathBuf, String> {
         let path = self.dir.join(format!(".tmp-{key}-{}", unique_suffix()));
-        fs::create_dir(&path).map_err(|err| format!("cannot create staging dir: {err}"))?;
+        private_dir_builder()
+            .create(&path)
+            .map_err(|err| format!("cannot create staging dir: {err}"))?;
         Ok(path)
     }
 
@@ -529,6 +551,49 @@ impl CheckpointStore {
     pub fn discard(staging: &Path) {
         let _ = fs::remove_dir_all(staging);
     }
+}
+
+fn private_dir_builder() -> fs::DirBuilder {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+}
+
+fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    let mut builder = private_dir_builder();
+    builder.recursive(true);
+    builder.create(dir)
+}
+
+/// Requires the store to be owned by this user and closed to everyone else, tightening a
+/// store this user owns and refusing one owned by someone else.
+#[cfg(unix)]
+fn ensure_owner_only(dir: &Path, meta: &fs::Metadata) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    // A file this process creates is owned by this user; compare that with the store's owner.
+    let probe = dir.join(format!(".owner-probe-{}", unique_suffix()));
+    let own_uid = fs::File::create(&probe)
+        .and_then(|file| file.metadata())
+        .map(|m| m.uid());
+    let _ = fs::remove_file(&probe);
+    let own_uid = own_uid.map_err(|err| format!("cannot probe checkpoint dir owner: {err}"))?;
+    if meta.uid() != own_uid {
+        return Err("checkpoint dir is owned by another user".to_string());
+    }
+    if meta.mode() & 0o077 != 0 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|err| format!("cannot restrict checkpoint dir permissions: {err}"))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_owner_only(_dir: &Path, _meta: &fs::Metadata) -> Result<(), String> {
+    Ok(())
 }
 
 pub(crate) fn ready_manifest(app_id: &str, screen_hash: &str) -> Manifest {
@@ -703,6 +768,23 @@ mod tests {
             keys,
             ["flows/common/otp.yaml", "flows/login.yaml", "media/a.png"]
         );
+
+        // A flow referenced without a YAML extension is still traversed.
+        let mut snap = BTreeMap::new();
+        snap.insert(
+            "login.yaml".to_string(),
+            b"appId: a\n---\n- runFlow: setup\n".to_vec(),
+        );
+        snap.insert(
+            "setup".to_string(),
+            b"appId: a\n---\n- runFlow: nested.yaml\n".to_vec(),
+        );
+        snap.insert(
+            "nested.yaml".to_string(),
+            b"appId: a\n---\n- tapOn: X\n".to_vec(),
+        );
+        let files = snapshot_subflow_files(&snap, "login.yaml").expect("walk");
+        assert!(files.contains_key("nested.yaml"), "{files:?}");
     }
 
     #[test]
@@ -740,15 +822,39 @@ mod tests {
         let mut other = base.clone();
         other[2].label = "Login".to_string();
         assert_ne!(sig(other), reference);
-        let mut retyped = base;
+        let mut retyped = base.clone();
         retyped[3].element_type = "StaticText".to_string();
         assert_ne!(sig(retyped), reference);
+
+        // Control state that selectors and assertions can read changes it too.
+        let mut toggled = base.clone();
+        toggled[3].checked = true;
+        assert_ne!(sig(toggled), reference);
+        let mut disabled = base.clone();
+        disabled[3].enabled = false;
+        assert_ne!(sig(disabled), reference);
+        let mut typed = base;
+        typed[2].value = Some("qa@example.com".to_string());
+        assert_ne!(sig(typed), reference);
     }
 
     #[test]
     fn store_commit_lookup_invalidate_round_trip() {
         let tmp = std::env::temp_dir().join(format!("deja-ckpt-test-{}", unique_suffix()));
         let store = CheckpointStore::open(&tmp).expect("open");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| fs::metadata(p).expect("stat").permissions().mode() & 0o777;
+            assert_eq!(mode(&tmp), 0o700, "the store must be owner-only");
+            let staging = store.staging("perm").expect("staging");
+            assert_eq!(mode(&staging), 0o700, "staging must be owner-only");
+            CheckpointStore::discard(&staging);
+            // An existing store with loose permissions is tightened on open.
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).expect("loosen");
+            CheckpointStore::open(&tmp).expect("reopen");
+            assert_eq!(mode(&tmp), 0o700);
+        }
         assert_eq!(store.lookup("k1"), Lookup::Missing);
         let staging = store.staging("k1").expect("staging");
         fs::create_dir(staging.join(STATE_DIR)).expect("state");

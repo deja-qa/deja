@@ -430,6 +430,7 @@ async fn handle_connection(
                                             capabilities: driver.capabilities().iter().collect(),
                                             session_key: acquired.session_key().to_string(),
                                             warm_hit: acquired.warm_hit(),
+                                            checkpoints: true,
                                         };
                                         lease = Some(acquired);
                                         if write_ndjson_frame(&mut writer, &msg).await.is_err() {
