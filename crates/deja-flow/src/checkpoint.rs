@@ -141,6 +141,9 @@ pub(crate) struct ActiveCheckpoint {
     pub app_id: String,
     pub after_root_step: usize,
     pub phase: ActivePhase,
+    /// `true` when the relaunch runs a subflow-owned launch, whose app target must not leak
+    /// into the parent flow (a cold file-based subflow restores the parent target on return).
+    pub restore_parent_app_id: bool,
 }
 
 /// Structural match of a qualifying prefix, before keys and app ids are resolved.
@@ -171,7 +174,9 @@ fn plain_file_run_flow(step: &FlowStep) -> Option<(&RunFlowStep, &str)> {
 
 fn clean_launch(step: &FlowStep) -> Option<&LaunchAppStep> {
     match step {
-        FlowStep::LaunchApp(launch) if launch.clear_state => Some(launch),
+        // A keychain-clearing launch is excluded: snapshots do not include the keychain, so a
+        // relaunch would clear the credentials the prefix stored.
+        FlowStep::LaunchApp(launch) if launch.clear_state && !launch.clear_keychain => Some(launch),
         _ => None,
     }
 }
@@ -308,7 +313,7 @@ fn hex(bytes: &[u8]) -> String {
 /// where the prefix ended.
 ///
 /// Only elements with an identifier or label count, in tree order, by type, identifier, label,
-/// value, and enabled/checked/selected state, since selectors and assertions can depend on
+/// value, on-screen, and enabled/checked/selected state, since selectors and assertions can depend on
 /// those. Geometry, focus, and empty container nodes are ignored: a dismissed keyboard can
 /// leave empty windows behind, and a relaunch never restores focus.
 pub(crate) fn screen_signature(hierarchy: &UiHierarchy) -> String {
@@ -329,6 +334,7 @@ pub(crate) fn screen_signature(hierarchy: &UiHierarchy) -> String {
         }
         hasher.update([
             u8::from(node.value.is_some()),
+            u8::from(node.is_on_screen),
             u8::from(node.enabled),
             u8::from(node.checked),
             u8::from(node.selected),
@@ -507,17 +513,20 @@ impl CheckpointStore {
             .map_err(|err| format!("cannot encode manifest: {err}"))?;
         fs::write(staging.join(MANIFEST_FILE), bytes)
             .map_err(|err| format!("cannot write manifest: {err}"))?;
-        match fs::rename(staging, self.entry(key)) {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                let _ = fs::remove_dir_all(staging);
-                if self.entry(key).is_dir() {
-                    Ok(())
-                } else {
-                    Err(format!("cannot publish checkpoint: {err}"))
-                }
-            }
+        if fs::rename(staging, self.entry(key)).is_ok() {
+            return Ok(());
         }
+        // Another run published first: keep its entry when it is usable. An unusable entry
+        // (corrupt manifest, missing state) is replaced instead of blocking every later run.
+        if self.lookup(key) != Lookup::Missing {
+            let _ = fs::remove_dir_all(staging);
+            return Ok(());
+        }
+        self.invalidate(key);
+        fs::rename(staging, self.entry(key)).map_err(|err| {
+            let _ = fs::remove_dir_all(staging);
+            format!("cannot publish checkpoint: {err}")
+        })
     }
 
     /// Records that `key` cannot be checkpointed, so later runs replay cold without retrying.
@@ -686,6 +695,7 @@ mod tests {
         for yaml in [
             "appId: a\n---\n- launchApp\n- runFlow: login.yaml\n",
             "appId: a\n---\n- launchApp:\n    clearState: true\n- tapOn: X\n",
+            "appId: a\n---\n- launchApp:\n    clearState: true\n    clearKeychain: true\n- runFlow: l.yaml\n",
             "appId: a\n---\n- launchApp:\n    clearState: true\n- runFlow:\n    file: l.yaml\n    optional: true\n",
             "appId: a\n---\n- launchApp:\n    clearState: true\n- runFlow:\n    file: l.yaml\n    when:\n      visible: X\n",
             "appId: a\nonFlowStart:\n  - tapOn: X\n---\n- launchApp:\n    clearState: true\n- runFlow: l.yaml\n",
@@ -833,9 +843,12 @@ mod tests {
         let mut disabled = base.clone();
         disabled[3].enabled = false;
         assert_ne!(sig(disabled), reference);
-        let mut typed = base;
+        let mut typed = base.clone();
         typed[2].value = Some("qa@example.com".to_string());
         assert_ne!(sig(typed), reference);
+        let mut scrolled_away = base;
+        scrolled_away[3].is_on_screen = false;
+        assert_ne!(sig(scrolled_away), reference);
     }
 
     #[test]
@@ -874,6 +887,16 @@ mod tests {
         assert!(!staging2.exists());
         store.invalidate("k1");
         assert_eq!(store.lookup("k1"), Lookup::Missing);
+
+        // A corrupt entry is replaced by the next publisher instead of blocking it.
+        fs::create_dir_all(tmp.join("k3").join("junk")).expect("corrupt entry");
+        let staging3 = store.staging("k3").expect("staging3");
+        fs::create_dir(staging3.join(STATE_DIR)).expect("state3");
+        store
+            .commit("k3", &staging3, &ready_manifest("a", "h3"))
+            .expect("commit over corrupt entry");
+        assert!(matches!(store.lookup("k3"), Lookup::Ready { .. }));
+        store.invalidate("k3");
         store.mark_unverifiable("k2", "a", "relaunch differs");
         assert_eq!(store.lookup("k2"), Lookup::Unverifiable);
         let leftovers: Vec<_> = fs::read_dir(&tmp)

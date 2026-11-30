@@ -249,6 +249,8 @@ fn push_char_bounded(out: &mut String, ch: char) -> Result<(), FlowExecutionErro
 const CHECKPOINT_SETTLE_POLLS: usize = 12;
 /// Delay between checkpoint hierarchy polls.
 const CHECKPOINT_POLL_INTERVAL: Duration = Duration::from_millis(300);
+/// Upper bound on one hierarchy request while reading the settled prefix screen.
+const CHECKPOINT_SETTLE_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Configuration for [`FlowExecutor`].
 #[derive(Debug, Clone)]
@@ -1178,10 +1180,23 @@ impl FlowExecutor {
             };
             let main_steps: &[FlowStep] = checkpoint_steps.as_deref().unwrap_or(&flow.steps);
 
-            // 1. onFlowStart -> 2. main steps.
-            let mut primary_result = self
-                .execute_steps(driver, &flow.header.on_flow_start, flow_dir, state, cancel)
-                .await;
+            // 1. onFlowStart -> 2. main steps. An attempt aborted while planning its checkpoint
+            // runs nothing; the caller replays it cold.
+            let mut primary_result = if !is_child_flow && state.checkpoint_info.abort.is_some() {
+                Err(Box::new(FailedStepContext {
+                    step_index: state.step_counter,
+                    command: "checkpoint".to_string(),
+                    label: "Checkpoint fallback".to_string(),
+                    kind: StepFailureKind::Cancelled,
+                    message: "checkpoint attempt aborted; replaying cold".to_string(),
+                    failed_app_id: None,
+                    visible_context: None,
+                    crash_signal: None,
+                }))
+            } else {
+                self.execute_steps(driver, &flow.header.on_flow_start, flow_dir, state, cancel)
+                    .await
+            };
             if primary_result.is_ok() {
                 primary_result = if !is_child_flow && state.checkpoint.is_some() {
                     self.execute_root_steps_with_checkpoint(
@@ -1350,6 +1365,10 @@ impl FlowExecutor {
                 );
                 return None;
             }
+            Err(_) if cancel.is_cancelled() => {
+                state.checkpoint_info.abort = Some(AttemptAbort::OutOfTime);
+                return None;
+            }
             Err(err) => {
                 state.checkpoint_info.set(
                     CheckpointStatus::Unsupported,
@@ -1482,6 +1501,7 @@ impl FlowExecutor {
                         state.checkpoint = Some(ActiveCheckpoint {
                             key,
                             app_id,
+                            restore_parent_app_id: shape.launch_in_subflow,
                             after_root_step: relaunch.len() - 1,
                             phase: ActivePhase::Verify {
                                 expected: screen_hash,
@@ -1490,6 +1510,12 @@ impl FlowExecutor {
                         let mut steps = relaunch;
                         steps.extend_from_slice(&flow.steps[shape.prefix_len..]);
                         Some(steps)
+                    }
+                    Err(_) if cancel.is_cancelled() => {
+                        // Out of time (or cancelled) mid-restore: keep the checkpoint and let
+                        // the caller replay cold with a fresh budget.
+                        state.checkpoint_info.abort = Some(AttemptAbort::OutOfTime);
+                        None
                     }
                     Err(err) => {
                         // The cold replay starts with its own clean launch, so a partial restore
@@ -1508,6 +1534,7 @@ impl FlowExecutor {
                 state.checkpoint = Some(ActiveCheckpoint {
                     key,
                     app_id,
+                    restore_parent_app_id: shape.launch_in_subflow,
                     after_root_step: shape.prefix_len - 1,
                     phase: ActivePhase::Create {
                         relaunch_steps: relaunch,
@@ -1527,6 +1554,9 @@ impl FlowExecutor {
         state: &mut RuntimeState,
         cancel: &CancellationToken,
     ) -> StepResult {
+        // A cold file-based subflow restores the parent's app target when it returns; the
+        // synthetic inline relaunch of a subflow-owned launch must do the same.
+        let parent_app_id = state.app_id.clone();
         for (index, step) in steps.iter().enumerate() {
             if cancel.is_cancelled() {
                 return Err(Box::new(FailedStepContext {
@@ -1548,6 +1578,11 @@ impl FlowExecutor {
                 .is_some_and(|active| active.after_root_step == index)
                 && let Some(active) = state.checkpoint.take()
             {
+                if active.restore_parent_app_id
+                    && matches!(active.phase, ActivePhase::Verify { .. })
+                {
+                    state.app_id = parent_app_id.clone();
+                }
                 self.run_checkpoint_hook(driver, active, flow_dir, state, cancel)
                     .await?;
             }
@@ -1656,10 +1691,14 @@ impl FlowExecutor {
                 }
                 state.last_hierarchy = None;
                 state.last_hierarchy_is_fresh = false;
-                if let Err(err) = self
+                let parent_app_id = state.app_id.clone();
+                let relaunched = self
                     .execute_steps(driver, &relaunch_steps, flow_dir, state, cancel)
-                    .await
-                {
+                    .await;
+                if active.restore_parent_app_id {
+                    state.app_id = parent_app_id;
+                }
+                if let Err(err) = relaunched {
                     CheckpointStore::discard(&staging);
                     if cancel.is_cancelled() {
                         drop(err);
@@ -1720,18 +1759,20 @@ impl FlowExecutor {
             if cancel.is_cancelled() {
                 return None;
             }
-            match driver
-                .hierarchy(app_id, self.config.include_system_ui, None, cancel)
-                .await
+            match tokio::time::timeout(
+                CHECKPOINT_SETTLE_REQUEST_TIMEOUT,
+                driver.hierarchy(app_id, self.config.include_system_ui, None, cancel),
+            )
+            .await
             {
-                Ok(hierarchy) => {
+                Ok(Ok(hierarchy)) => {
                     let signature = screen_signature(&hierarchy);
                     if previous.as_deref() == Some(signature.as_str()) {
                         return Some(signature);
                     }
                     previous = Some(signature);
                 }
-                Err(_) => previous = None,
+                Ok(Err(_)) | Err(_) => previous = None,
             }
             if attempt + 1 < CHECKPOINT_SETTLE_POLLS {
                 tokio::select! {
@@ -1764,20 +1805,27 @@ impl FlowExecutor {
             if cancel.is_cancelled() {
                 return false;
             }
-            if let Ok(hierarchy) = driver
-                .hierarchy(app_id, self.config.include_system_ui, None, cancel)
-                .await
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            if let Ok(Ok(hierarchy)) = tokio::time::timeout(
+                remaining,
+                driver.hierarchy(app_id, self.config.include_system_ui, None, cancel),
+            )
+            .await
                 && screen_signature(&hierarchy) == expected
             {
                 return true;
             }
-            if Instant::now() >= deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return false;
             }
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return false,
-                _ = tokio::time::sleep(CHECKPOINT_POLL_INTERVAL) => {}
+                _ = tokio::time::sleep(CHECKPOINT_POLL_INTERVAL.min(remaining)) => {}
             }
         }
     }

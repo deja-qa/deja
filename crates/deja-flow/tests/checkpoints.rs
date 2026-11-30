@@ -55,6 +55,10 @@ struct Model {
     loading_left: usize,
     /// The next N non-clean launches fail.
     fail_relaunches: usize,
+    /// App ids passed to `hierarchy`, in order.
+    hierarchy_apps: Vec<String>,
+    /// Delay inside `restore_app_state` (a large snapshot).
+    restore_delay: Option<Duration>,
     logins: usize,
     snapshots: usize,
     restores: usize,
@@ -159,6 +163,12 @@ impl PlatformDriver for AppModel {
         _cancel: &'a CancellationToken,
     ) -> DriverFuture<'a, ()> {
         Box::pin(async move {
+            if let Some(delay) = self.with(|m| m.restore_delay) {
+                tokio::select! {
+                    _ = _cancel.cancelled() => return Err(deja_flow::DriverError::Cancelled),
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
             let flag = fs::read_to_string(src.join("logged_in"))?;
             self.with(|m| {
                 m.running = false;
@@ -261,6 +271,7 @@ impl PlatformDriver for AppModel {
         _c: &'a CancellationToken,
     ) -> DriverFuture<'a, UiHierarchy> {
         let label = self.with(|m| {
+            m.hierarchy_apps.push(_app_id.to_string());
             if !m.running {
                 "Springboard".to_string()
             } else if m.loading_left > 0 {
@@ -724,5 +735,54 @@ async fn a_flow_timeout_during_checkpoint_work_replays_cold() {
             .is_some_and(|r| r.contains("timeout")),
         "{:?}",
         outcome.checkpoint
+    );
+}
+
+#[tokio::test]
+async fn a_subflow_relaunch_keeps_the_parent_app_target() {
+    let root = "appId: app.root\n---\n- runFlow: login.yaml\n- assertVisible: Home\n";
+    let fx = Fixture::new(root, LOGIN_WITH_LAUNCH);
+    let driver = AppModel::new();
+    for expected in [CheckpointStatus::Created, CheckpointStatus::Hit] {
+        driver.with(|m| m.hierarchy_apps.clear());
+        let outcome = fx.run(&driver, true).await;
+        assert!(outcome.passed, "{:?}", outcome.failed_step);
+        assert_eq!(status(&outcome), expected);
+        driver.with(|m| {
+            assert_eq!(
+                m.hierarchy_apps.last().map(String::as_str),
+                Some("app.root"),
+                "the suffix must target the parent app like a cold run: {:?}",
+                m.hierarchy_apps
+            );
+        });
+    }
+}
+
+#[tokio::test]
+async fn a_flow_timeout_during_restore_replays_cold_and_keeps_the_checkpoint() {
+    let fx = Fixture::new(ROOT_LAUNCH_THEN_RUN, LOGIN_PLAIN);
+    let driver = AppModel::new();
+    assert_eq!(
+        status(&fx.run(&driver, true).await),
+        CheckpointStatus::Created
+    );
+    driver.with(|m| m.restore_delay = Some(Duration::from_secs(5)));
+    let outcome = fx
+        .run_with(&driver, true, |cfg| {
+            cfg.flow_timeout = Some(Duration::from_millis(500));
+        })
+        .await;
+    assert!(
+        outcome.passed,
+        "the cold replay decides: {:?}",
+        outcome.failed_step
+    );
+    assert_eq!(status(&outcome), CheckpointStatus::Replayed);
+    driver.with(|m| m.restore_delay = None);
+    assert_eq!(
+        status(&fx.run(&driver, true).await),
+        CheckpointStatus::Hit,
+        "running out of time must not delete a good checkpoint"
     );
 }
