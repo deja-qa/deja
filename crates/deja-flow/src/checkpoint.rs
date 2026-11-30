@@ -270,6 +270,8 @@ pub(crate) struct PrefixAudit {
     pub clears_keychain: bool,
     /// A hit would skip the screenshots and their artifacts.
     pub screenshots: bool,
+    /// `addMedia` changes the simulator-wide media library, which snapshots do not include.
+    pub adds_media: bool,
 }
 
 impl PrefixAudit {
@@ -282,6 +284,7 @@ impl PrefixAudit {
                     self.clears_keychain |= launch.clear_keychain;
                 }
                 FlowStep::TakeScreenshot(_) => self.screenshots = true,
+                FlowStep::AddMedia(_) => self.adds_media = true,
                 FlowStep::RunFlow(RunFlowStep {
                     target: RunFlowTarget::Commands(cmds),
                     ..
@@ -311,6 +314,8 @@ impl PrefixAudit {
             Some("the prefix launches the app more than once")
         } else if self.screenshots {
             Some("the prefix takes screenshots, which every run must produce")
+        } else if self.adds_media {
+            Some("the prefix adds media to the simulator, which checkpoints do not save")
         } else {
             None
         }
@@ -381,34 +386,79 @@ fn hex(bytes: &[u8]) -> String {
 /// Stable signature of what a screen shows, used to verify that a relaunch on saved state lands
 /// where the prefix ended.
 ///
-/// Only elements with an identifier or label count, in tree order, by type, identifier, label,
-/// value, and on-screen/focused/enabled/checked/selected state, since selectors and assertions
-/// can depend on those. Geometry and empty container nodes are ignored: a dismissed keyboard
-/// can leave empty windows behind.
+/// Only elements with an identifier or label count, in tree order, with everything the selector
+/// engine can read: type, identifier, label, title, value, placeholder, on-screen, focused,
+/// enabled, checked, selected and hittable state, rounded frames, and the nearest counted
+/// ancestor. Empty container nodes are ignored, since a dismissed keyboard can leave empty
+/// windows behind; anything else that differs replays cold.
 pub(crate) fn screen_signature(hierarchy: &UiHierarchy) -> String {
-    let mut hasher = Sha256::new();
-    for node in &hierarchy.nodes {
-        if node.identifier.is_empty() && node.label.is_empty() {
-            continue;
+    use std::collections::HashMap;
+
+    let included =
+        |node: &crate::driver::UiNode| !(node.identifier.is_empty() && node.label.is_empty());
+    let by_index: HashMap<usize, &crate::driver::UiNode> =
+        hierarchy.nodes.iter().map(|n| (n.index, n)).collect();
+    // Position of each included node in signature order, so structure is compared through
+    // included ancestors only and empty containers cannot shift it.
+    let positions: HashMap<usize, u64> = hierarchy
+        .nodes
+        .iter()
+        .filter(|n| included(n))
+        .enumerate()
+        .map(|(pos, n)| (n.index, pos as u64))
+        .collect();
+    let nearest_included_ancestor = |node: &crate::driver::UiNode| -> u64 {
+        let mut cursor = node.parent_index;
+        let mut hops = 0usize;
+        while let Some(idx) = cursor {
+            if let Some(pos) = positions.get(&idx) {
+                return *pos;
+            }
+            hops += 1;
+            if hops > hierarchy.nodes.len() {
+                break;
+            }
+            cursor = by_index.get(&idx).and_then(|n| n.parent_index);
         }
+        u64::MAX
+    };
+    let rect = |r: &crate::driver::UiRect| -> [i64; 4] {
+        [r.x, r.y, r.width, r.height].map(|v| v.round() as i64)
+    };
+
+    let mut hasher = Sha256::new();
+    for node in hierarchy.nodes.iter().filter(|n| included(n)) {
         let value = node.value.as_deref().unwrap_or("");
+        let placeholder = node.placeholder_value.as_deref().unwrap_or("");
         for part in [
             node.element_type.as_str(),
             node.identifier.as_str(),
             node.label.as_str(),
+            node.title.as_str(),
             value,
+            placeholder,
         ] {
             hasher.update((part.len() as u64).to_le_bytes());
             hasher.update(part.as_bytes());
         }
         hasher.update([
             u8::from(node.value.is_some()),
+            u8::from(node.placeholder_value.is_some()),
             u8::from(node.is_on_screen),
             u8::from(node.has_focus),
             u8::from(node.enabled),
             u8::from(node.checked),
             u8::from(node.selected),
+            u8::from(node.hittable),
+            u8::from(node.visible_frame.is_some()),
         ]);
+        hasher.update(nearest_included_ancestor(node).to_le_bytes());
+        for v in rect(&node.frame)
+            .into_iter()
+            .chain(node.visible_frame.as_ref().map(rect).into_iter().flatten())
+        {
+            hasher.update(v.to_le_bytes());
+        }
     }
     hex(&hasher.finalize())
 }
@@ -806,6 +856,9 @@ mod tests {
         let shooting = audit("appId: a\nonFlowStart:\n  - takeScreenshot: s\n---\n- tapOn: X\n");
         assert!(shooting.screenshots);
         assert!(shooting.ineligible_reason().is_some());
+        let media = audit("appId: a\n---\n- addMedia:\n    - a.png\n");
+        assert!(media.adds_media);
+        assert!(media.ineligible_reason().is_some());
     }
 
     #[test]
@@ -910,6 +963,16 @@ mod tests {
             node("StaticText", "screen_catalog", "Catalog"),
             node("Button", "add_to_cart", "Add to cart"),
         ];
+        // Tree: Application(0) > Other(1) > {Catalog(2), Add to cart(3)}.
+        let mut base = base;
+        for (i, n) in base.iter_mut().enumerate() {
+            n.index = i;
+            n.parent_index = match i {
+                0 => None,
+                1 => Some(0),
+                _ => Some(1),
+            };
+        }
         let sig = |nodes: Vec<UiNode>| {
             screen_signature(&UiHierarchy {
                 nodes,
@@ -918,12 +981,27 @@ mod tests {
         };
         let reference = sig(base.clone());
 
-        // A dismissed keyboard leaves empty windows; frames can differ after a relaunch.
+        // A dismissed keyboard leaves empty windows behind after a relaunch.
         let mut relaunched = base.clone();
-        relaunched.push(node("Window", "", ""));
-        relaunched.push(node("Other", "", ""));
-        relaunched[2].frame = UiRect::new(1.0, 2.0, 3.0, 4.0);
+        let mut window = node("Window", "", "");
+        window.index = 4;
+        let mut other = node("Other", "", "");
+        other.index = 5;
+        other.parent_index = Some(4);
+        relaunched.push(window);
+        relaunched.push(other);
         assert_eq!(sig(relaunched), reference);
+
+        // Moving an element, re-parenting it, or changing hittability changes the signature.
+        let mut moved = base.clone();
+        moved[2].frame = UiRect::new(1.0, 2.0, 3.0, 4.0);
+        assert_ne!(sig(moved), reference);
+        let mut reparented = base.clone();
+        reparented[3].parent_index = Some(2);
+        assert_ne!(sig(reparented), reference);
+        let mut toggled_hit = base.clone();
+        toggled_hit[3].hittable = !toggled_hit[3].hittable;
+        assert_ne!(sig(toggled_hit), reference);
 
         // A different screen, label, or element type changes the signature.
         let mut other = base.clone();

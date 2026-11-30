@@ -427,11 +427,12 @@ Checkpoints change speed, never outcomes:
 - A failure after restoring reruns the whole flow cold. Flows whose later steps make server-side
   writes that cannot be repeated should not use `--checkpoints` yet.
 - Checkpoints are stored owner-only (`0700`), since they hold real app data such as sessions.
-- Verification compares element types, identifiers, labels, values, and enabled, checked, and
-  selected state, and waits up to 10 s for splash or loading screens to pass.
+- Verification compares everything selectors can read on labelled elements (types, identifiers,
+  labels, values, states, rounded frames, and nesting), ignoring only empty containers, and waits
+  up to 10 s for splash or loading screens to pass. Truncated or unreadable screens replay cold.
 
-A prefix is never checkpointed when it clears the keychain, launches the app more than once, or
-takes screenshots, since a hit could not reproduce those.
+A prefix is never checkpointed when it clears the keychain, launches the app more than once, takes
+screenshots, or adds media, since a hit could not reproduce those.
 
 Not covered yet: Android and Web, `deja mcp`, flows with `onFlowStart`, and a `runFlow` with `when`
 or `optional`. Human output prints one `Checkpoint ...` line on stderr. Reports and `deja-summary`
