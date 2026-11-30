@@ -241,8 +241,11 @@ impl DaemonClient {
             Some(dur) => tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
+                    // The reply may still arrive later; close rather than let it reach the
+                    // next request on this connection (DEJA-89).
                     let mut state = self.dispatch.lock().unwrap_or_else(|p| p.into_inner());
                     let _ = state.pending_control.take();
+                    state.close_and_wake_all();
                     return Err(DriverError::Cancelled);
                 }
                 timed = tokio::time::timeout(dur, rx) => match timed {
@@ -250,6 +253,7 @@ impl DaemonClient {
                     Err(_) => {
                         let mut state = self.dispatch.lock().unwrap_or_else(|p| p.into_inner());
                         let _ = state.pending_control.take();
+                        state.close_and_wake_all();
                         return Err(DriverError::Timeout {
                             operation: "daemon_control".to_string(),
                             elapsed_ms: dur.as_millis() as u64,
@@ -261,8 +265,11 @@ impl DaemonClient {
             None => tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
+                    // The reply may still arrive later; close rather than let it reach the
+                    // next request on this connection (DEJA-89).
                     let mut state = self.dispatch.lock().unwrap_or_else(|p| p.into_inner());
                     let _ = state.pending_control.take();
+                    state.close_and_wake_all();
                     return Err(DriverError::Cancelled);
                 }
                 inner = rx => inner,

@@ -99,7 +99,9 @@ where
         Err(ReleaseError::Cancelled) => Err(DriverFactoryError::Cancelled),
         // A different daemon now serves that directory: never ask it to release or tell the user
         // to stop it, since it does not own this simulator.
-        Err(ReleaseError::NotHolder) => Err(busy_error(udid, None, None)),
+        Err(ReleaseError::NotHolder) => Err(DriverFactoryError::Runtime(format!(
+            "iOS simulator {udid} is locked by another Déjà process (pid {holder_pid}) that is not the daemon now running in its recorded directory; wait for it to finish or use a different simulator"
+        ))),
         Err(ReleaseError::Failed(_)) => Err(busy_error(
             udid,
             holder.as_ref(),
@@ -408,10 +410,12 @@ mod tests {
         .unwrap_err();
         assert_eq!(*seen_pid.lock().unwrap(), 4242);
         let msg = message(err);
+        assert!(!msg.contains("DEJA_DAEMON_DIR="), "{msg}");
         assert!(
-            !msg.contains("DEJA_DAEMON_DIR="),
-            "must not point at the replacement daemon: {msg}"
+            !msg.contains("daemon stop"),
+            "no stop advice for a daemon known not to hold the simulator: {msg}"
         );
+        assert!(msg.contains("pid 4242"), "{msg}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

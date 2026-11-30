@@ -537,7 +537,11 @@ impl DriverPool {
         if lc.shutting_down {
             return false;
         }
-        if self.active_leases.load(Ordering::SeqCst) == 0 && self.idle_elapsed() >= idle_timeout {
+        // An idle-device release in flight counts as activity (DEJA-89).
+        if self.active_leases.load(Ordering::SeqCst) == 0
+            && self.in_flight_releases.load(Ordering::SeqCst) == 0
+            && self.idle_elapsed() >= idle_timeout
+        {
             lc.shutting_down = true;
             self.shutdown_token.cancel();
             true
@@ -723,8 +727,9 @@ impl DriverPool {
         })
     }
 
-    /// Shut down the pooled driver for `(platform, device)` if no client is leasing it, so a
-    /// process outside this daemon (for example a `--no-daemon` run) can take the device (DEJA-89).
+    /// Shut down the pooled driver for an iOS `device` if no client is leasing it, so a process
+    /// outside this daemon (for example a `--no-daemon` run) can take the simulator (DEJA-89).
+    /// Other platforms always get [`ReleaseIdleOutcome::Busy`] and are never touched.
     ///
     /// Takes every matching slot gate before evicting anything, so [`ReleaseIdleOutcome::Busy`]
     /// always means nothing changed. Teardown runs in its own task that keeps the gates and an
@@ -735,6 +740,11 @@ impl DriverPool {
         platform: &str,
         device: &str,
     ) -> ReleaseIdleOutcome {
+        // Only iOS: one slot per simulator, so the device-wide check cannot race a lease that
+        // creates a new slot for another configuration (Web can have several per device).
+        if platform != "ios" {
+            return ReleaseIdleOutcome::Busy;
+        }
         let in_flight = {
             let lc = self.lifecycle.lock().unwrap_or_else(|p| p.into_inner());
             if lc.shutting_down {
@@ -742,6 +752,7 @@ impl DriverPool {
                 return ReleaseIdleOutcome::NotPooled;
             }
             self.in_flight_releases.fetch_add(1, Ordering::SeqCst);
+            self.touch_activity();
             InFlightRelease {
                 pool: Arc::clone(self),
             }
