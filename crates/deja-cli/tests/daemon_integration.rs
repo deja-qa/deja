@@ -27,6 +27,7 @@ use deja_cli::daemon::paths::{
     DaemonMetadata, DaemonPaths, acquire_daemon_lock, connect_verified, current_uid,
     probe_daemon_lock_held, read_daemon_metadata, write_daemon_metadata,
 };
+use deja_cli::daemon::pool::ReleaseIdleOutcome;
 use deja_cli::daemon::server::DaemonServer;
 use deja_cli::driver_factory::{
     DoctorCheck, DoctorProbeRequest, DoctorProbes, DriverContext, DriverFactory,
@@ -126,6 +127,10 @@ struct DaemonMockDriver {
     hierarchy_entered: Option<Arc<Notify>>,
     /// If `true`, `hierarchy` blocks until `cancel.cancelled()`.
     block_hierarchy_until_cancel: Arc<AtomicBool>,
+    /// Artificial `shutdown` duration in milliseconds (slow teardown tests).
+    shutdown_delay_ms: Arc<AtomicU64>,
+    /// Count of `shutdown` calls that ran to completion (after `shutdown_delay_ms`).
+    shutdown_completed: Arc<AtomicUsize>,
 }
 
 impl DaemonMockDriver {
@@ -153,6 +158,8 @@ impl DaemonMockDriver {
             hierarchy_cancelled: Arc::new(AtomicBool::new(false)),
             hierarchy_entered: None,
             block_hierarchy_until_cancel: Arc::new(AtomicBool::new(false)),
+            shutdown_delay_ms: Arc::new(AtomicU64::new(0)),
+            shutdown_completed: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -485,6 +492,11 @@ impl PlatformDriver for DaemonMockDriver {
         Box::pin(async move {
             self.shutdown_count.fetch_add(1, Ordering::SeqCst);
             self.record("shutdown");
+            let delay = self.shutdown_delay_ms.load(Ordering::SeqCst);
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            self.shutdown_completed.fetch_add(1, Ordering::SeqCst);
             Ok(())
         })
     }
@@ -2483,4 +2495,291 @@ fn regression_r3_f1_daemon_stop_never_deletes_preexisting_tmp_contents() {
         .map(|e| e.file_name())
         .collect();
     assert_eq!(leftovers, vec![std::ffi::OsString::from("preexisting.txt")]);
+}
+
+#[tokio::test]
+async fn deja89_release_idle_device_frees_only_unleased_slots() {
+    // A `--no-daemon` run that finds the simulator held by an idle pooled driver asks the daemon
+    // to release it; a device that is mid-lease must never be torn down.
+    let dir = ShortDaemonDir::new("d89-rel");
+    let paths = DaemonPaths::from_dir(dir.path().to_path_buf()).unwrap();
+    let factory = DaemonMockFactory::new(Arc::new(|_, _| DaemonMockDriver::new("ios")));
+    let server = DaemonServer::bind(
+        paths.clone(),
+        Arc::clone(&factory) as Arc<dyn DriverFactory>,
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    let srv_cancel = CancellationToken::new();
+    let srv_handle = tokio::spawn(server.run(srv_cancel.clone()));
+    let df = DaemonDriverFactory::with_daemon_dir(
+        Arc::clone(&factory) as Arc<dyn DriverFactory>,
+        dir.path().to_path_buf(),
+        false,
+    );
+    let cancel = CancellationToken::new();
+    let device = "cccccccc-1111-2222-3333-444444444444";
+    let ctx = sample_ctx("ios", device, "dev.deja.app");
+    let control = DaemonClient::connect(&paths).await.unwrap();
+
+    // Nothing pooled yet.
+    assert_eq!(
+        control
+            .release_idle_device("ios", device, &cancel)
+            .await
+            .unwrap(),
+        ReleaseIdleOutcome::NotPooled
+    );
+
+    // Leased: refused without touching the driver.
+    let driver = df.create(&ctx, &cancel).await.unwrap();
+    driver.ensure_session(&cancel).await.unwrap();
+    assert_eq!(
+        control
+            .release_idle_device("ios", &device.to_ascii_uppercase(), &cancel)
+            .await
+            .unwrap(),
+        ReleaseIdleOutcome::Busy
+    );
+    assert_eq!(factory.total_shutdowns(), 0);
+
+    // Idle after a clean lease release: shut down, and the next lease cold-creates a new driver.
+    driver.shutdown().await.unwrap();
+    assert_eq!(
+        control
+            .release_idle_device("ios", device, &cancel)
+            .await
+            .unwrap(),
+        ReleaseIdleOutcome::Released
+    );
+    assert_eq!(factory.total_shutdowns(), 1);
+    let status = control.status(&cancel).await.unwrap();
+    assert_eq!(status.pooled_sessions, 0);
+
+    let again = df.create(&ctx, &cancel).await.unwrap();
+    again.ensure_session(&cancel).await.unwrap();
+    assert_eq!(factory.create_count.load(Ordering::SeqCst), 2);
+    again.shutdown().await.unwrap();
+
+    srv_cancel.cancel();
+    srv_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn deja89_r1_busy_release_leaves_every_matching_slot_intact() {
+    // Two Web configurations share device `chromium` but use separate slots. Releases are iOS-only
+    // (one slot per simulator), so Web always reports Busy and no driver is ever shut down.
+    let dir = ShortDaemonDir::new("d89-busy");
+    let paths = DaemonPaths::from_dir(dir.path().to_path_buf()).unwrap();
+    let factory = DaemonMockFactory::new(Arc::new(|_, _| DaemonMockDriver::new("web")));
+    let server = DaemonServer::bind(
+        paths.clone(),
+        Arc::clone(&factory) as Arc<dyn DriverFactory>,
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    let srv_cancel = CancellationToken::new();
+    let srv_handle = tokio::spawn(server.run(srv_cancel.clone()));
+    let df = DaemonDriverFactory::with_daemon_dir(
+        Arc::clone(&factory) as Arc<dyn DriverFactory>,
+        dir.path().to_path_buf(),
+        false,
+    );
+    let cancel = CancellationToken::new();
+    let ctx_a = sample_ctx("web", "chromium", "http://127.0.0.1:4174");
+    let mut ctx_b = ctx_a.clone();
+    ctx_b.screen_size = Some(json!("390x844"));
+
+    let idle = df.create(&ctx_a, &cancel).await.unwrap();
+    idle.ensure_session(&cancel).await.unwrap();
+    idle.shutdown().await.unwrap();
+    let leased = df.create(&ctx_b, &cancel).await.unwrap();
+    leased.ensure_session(&cancel).await.unwrap();
+
+    let control = DaemonClient::connect(&paths).await.unwrap();
+    assert_eq!(
+        control
+            .release_idle_device("web", "chromium", &cancel)
+            .await
+            .unwrap(),
+        ReleaseIdleOutcome::Busy
+    );
+    assert_eq!(factory.total_shutdowns(), 0, "Busy must change nothing");
+    assert_eq!(control.status(&cancel).await.unwrap().pooled_sessions, 2);
+
+    // Swap which slot is leased so the idle one sorts both before and after the leased one.
+    leased.shutdown().await.unwrap();
+    let leased_a = df.create(&ctx_a, &cancel).await.unwrap();
+    leased_a.ensure_session(&cancel).await.unwrap();
+    assert_eq!(
+        control
+            .release_idle_device("web", "chromium", &cancel)
+            .await
+            .unwrap(),
+        ReleaseIdleOutcome::Busy
+    );
+    assert_eq!(factory.total_shutdowns(), 0, "Busy must change nothing");
+    assert_eq!(control.status(&cancel).await.unwrap().pooled_sessions, 2);
+
+    leased_a.shutdown().await.unwrap();
+    srv_cancel.cancel();
+    srv_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn deja89_r1_daemon_shutdown_waits_for_in_flight_release_teardown() {
+    // A slow release teardown (longer than shutdown's 5s slot wait plus its 1s handler grace)
+    // must still finish before the daemon reports stopped and releases its lock.
+    let dir = ShortDaemonDir::new("d89-slow");
+    let paths = DaemonPaths::from_dir(dir.path().to_path_buf()).unwrap();
+    let factory = DaemonMockFactory::new(Arc::new(|_, _| DaemonMockDriver::new("ios")));
+    let server = DaemonServer::bind(
+        paths.clone(),
+        Arc::clone(&factory) as Arc<dyn DriverFactory>,
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    let srv_handle = tokio::spawn(server.run(CancellationToken::new()));
+    let df = DaemonDriverFactory::with_daemon_dir(
+        Arc::clone(&factory) as Arc<dyn DriverFactory>,
+        dir.path().to_path_buf(),
+        false,
+    );
+    let cancel = CancellationToken::new();
+    let device = "dddddddd-1111-2222-3333-444444444444";
+    let ctx = sample_ctx("ios", device, "dev.deja.app");
+    let driver = df.create(&ctx, &cancel).await.unwrap();
+    driver.ensure_session(&cancel).await.unwrap();
+    driver.shutdown().await.unwrap();
+    let pooled = factory.created_drivers.lock().unwrap()[0].clone();
+    pooled.shutdown_delay_ms.store(6_500, Ordering::SeqCst);
+
+    let paths_r = paths.clone();
+    let release = tokio::spawn(async move {
+        let c = DaemonClient::connect(&paths_r).await.unwrap();
+        c.release_idle_device("ios", device, &CancellationToken::new())
+            .await
+    });
+    // Let the release start its teardown, then stop the daemon.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let stopper = DaemonClient::connect(&paths).await.unwrap();
+    let _ = stopper.shutdown_daemon(&CancellationToken::new()).await;
+    tokio::time::timeout(Duration::from_secs(20), srv_handle)
+        .await
+        .expect("daemon did not stop")
+        .unwrap();
+    assert_eq!(
+        pooled.shutdown_completed.load(Ordering::SeqCst),
+        1,
+        "the released driver must finish its teardown before the daemon stops"
+    );
+    let _ = release.await;
+}
+
+#[tokio::test]
+async fn deja89_r3_idle_ttl_waits_for_in_flight_release() {
+    // A release accepted just before the idle deadline must keep the daemon (and any other warm
+    // devices) alive until its teardown finishes.
+    let dir = ShortDaemonDir::new("d89-ttl");
+    let paths = DaemonPaths::from_dir(dir.path().to_path_buf()).unwrap();
+    let factory = DaemonMockFactory::new(Arc::new(|_, _| DaemonMockDriver::new("ios")));
+    let server = DaemonServer::bind(
+        paths.clone(),
+        Arc::clone(&factory) as Arc<dyn DriverFactory>,
+        Duration::from_millis(400),
+    )
+    .unwrap();
+    let srv_handle = tokio::spawn(server.run(CancellationToken::new()));
+    let df = DaemonDriverFactory::with_daemon_dir(
+        Arc::clone(&factory) as Arc<dyn DriverFactory>,
+        dir.path().to_path_buf(),
+        false,
+    );
+    let cancel = CancellationToken::new();
+    let device = "eeeeeeee-1111-2222-3333-444444444444";
+    let ctx = sample_ctx("ios", device, "dev.deja.app");
+    let d = df.create(&ctx, &cancel).await.unwrap();
+    d.ensure_session(&cancel).await.unwrap();
+    d.shutdown().await.unwrap();
+    let pooled = factory.created_drivers.lock().unwrap()[0].clone();
+    pooled.shutdown_delay_ms.store(1_500, Ordering::SeqCst);
+
+    let control = DaemonClient::connect(&paths).await.unwrap();
+    let release = tokio::spawn(async move {
+        control
+            .release_idle_device("ios", device, &CancellationToken::new())
+            .await
+    });
+    // Well past the 400ms idle TTL, the release is still tearing down: the daemon must be up.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_eq!(pooled.shutdown_completed.load(Ordering::SeqCst), 0);
+    // Idle shutdown would unlink the socket and stop every other warm device at this point.
+    let probe = DaemonClient::connect(&paths)
+        .await
+        .expect("idle TTL must not start shutdown during a release");
+    let status = probe.status(&CancellationToken::new()).await.unwrap();
+    assert!(status.running);
+
+    assert_eq!(
+        release.await.unwrap().unwrap(),
+        ReleaseIdleOutcome::Released
+    );
+    assert_eq!(pooled.shutdown_completed.load(Ordering::SeqCst), 1);
+    tokio::time::timeout(Duration::from_secs(5), srv_handle)
+        .await
+        .expect("idle TTL must fire once the release is done")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn deja89_r3_cancelled_control_request_closes_the_connection() {
+    // After a cancelled release, its late reply must never be read as the answer to a later
+    // request on the same connection.
+    let dir = ShortDaemonDir::new("d89-cxl");
+    let paths = DaemonPaths::from_dir(dir.path().to_path_buf()).unwrap();
+    let factory = DaemonMockFactory::new(Arc::new(|_, _| DaemonMockDriver::new("ios")));
+    let server = DaemonServer::bind(
+        paths.clone(),
+        Arc::clone(&factory) as Arc<dyn DriverFactory>,
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    let srv_cancel = CancellationToken::new();
+    let srv_handle = tokio::spawn(server.run(srv_cancel.clone()));
+    let df = DaemonDriverFactory::with_daemon_dir(
+        Arc::clone(&factory) as Arc<dyn DriverFactory>,
+        dir.path().to_path_buf(),
+        false,
+    );
+    let cancel = CancellationToken::new();
+    let device = "ffffffff-1111-2222-3333-444444444444";
+    let ctx = sample_ctx("ios", device, "dev.deja.app");
+    let d = df.create(&ctx, &cancel).await.unwrap();
+    d.ensure_session(&cancel).await.unwrap();
+    d.shutdown().await.unwrap();
+    factory.created_drivers.lock().unwrap()[0]
+        .shutdown_delay_ms
+        .store(800, Ordering::SeqCst);
+
+    let control = DaemonClient::connect(&paths).await.unwrap();
+    let release_cancel = CancellationToken::new();
+    let rc = release_cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        rc.cancel();
+    });
+    let res = control
+        .release_idle_device("ios", device, &release_cancel)
+        .await;
+    assert!(matches!(res, Err(DriverError::Cancelled)), "{res:?}");
+    // Wait past the teardown so the stale reply would have arrived.
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    let status = control.status(&CancellationToken::new()).await;
+    assert!(
+        matches!(status, Err(DriverError::SessionClosed(_))),
+        "a cancelled control request must close the connection, got {status:?}"
+    );
+
+    srv_cancel.cancel();
+    srv_handle.await.unwrap();
 }

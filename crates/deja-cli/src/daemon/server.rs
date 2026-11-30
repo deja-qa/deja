@@ -16,6 +16,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
+use crate::daemon::daemon_lock_owner_note;
 use crate::daemon::paths::{
     DaemonLock, DaemonMetadata, DaemonPathError, DaemonPaths, acquire_daemon_lock,
     bind_daemon_socket, current_proc_start_time, current_uid, remove_if_not_symlink,
@@ -83,6 +84,9 @@ impl DaemonServer {
         let Some(lock) = acquire_daemon_lock(&paths)? else {
             return Err(DaemonStartError::AlreadyRunning);
         };
+        // Simulator locks taken by drivers in this process name this daemon, so a process that
+        // finds a simulator busy can ask us to release an idle one (DEJA-89).
+        deja_driver_ios::set_simulator_lock_owner_note(daemon_lock_owner_note(&paths));
         let daemon_uid = current_uid().map_err(DaemonPathError::Io)?;
 
         // Remove any stale `daemon.json` BEFORE publishing the new socket so connecting clients
@@ -347,6 +351,18 @@ async fn handle_connection(
                                     pid: metadata.pid,
                                 };
                                 if write_ndjson_frame(&mut writer, &pong).await.is_err() {
+                                    break;
+                                }
+                            }
+                            ClientMessage::ReleaseIdleDevice { platform, device } => {
+                                let outcome = pool.release_idle_device(&platform, &device).await;
+                                if write_ndjson_frame(
+                                    &mut writer,
+                                    &ServerMessage::IdleDeviceReleased { outcome },
+                                )
+                                .await
+                                .is_err()
+                                {
                                     break;
                                 }
                             }

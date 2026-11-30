@@ -780,6 +780,11 @@ pub enum ClientMessage {
         id: u64,
     },
     LeaseRelease,
+    /// Shut down an idle pooled driver for a device so another process can use it (DEJA-89).
+    ReleaseIdleDevice {
+        platform: String,
+        device: String,
+    },
 }
 
 /// Daemon-to-client NDJSON message.
@@ -807,6 +812,9 @@ pub enum ServerMessage {
         result: WireDriverResult,
     },
     LeaseReleased,
+    IdleDeviceReleased {
+        outcome: crate::daemon::pool::ReleaseIdleOutcome,
+    },
     ProtocolError {
         message: String,
     },

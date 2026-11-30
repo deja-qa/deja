@@ -9,6 +9,7 @@ pub mod exit_codes;
 pub mod fs_safe;
 pub mod output;
 pub mod repo_check;
+pub mod sim_lock;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;

@@ -71,6 +71,26 @@ pub const ALLOWED_DAEMON_SPAWN_ENV_KEYS: &[&str] = &[
     "XDG_CACHE_HOME",
 ];
 
+/// Prefix of the simulator-lock owner note written by drivers running inside a daemon; the rest
+/// is the daemon directory.
+pub const DAEMON_LOCK_OWNER_PREFIX: &str = "deja-daemon:";
+
+/// Simulator-lock owner note for a daemon serving `paths`.
+#[cfg(unix)]
+#[must_use]
+pub fn daemon_lock_owner_note(paths: &paths::DaemonPaths) -> String {
+    format!("{DAEMON_LOCK_OWNER_PREFIX}{}", paths.dir.display())
+}
+
+/// Daemon directory named by a simulator-lock owner note, if the holder is a daemon.
+#[must_use]
+pub fn daemon_dir_from_lock_owner(owner: &str) -> Option<std::path::PathBuf> {
+    owner
+        .strip_prefix(DAEMON_LOCK_OWNER_PREFIX)
+        .filter(|d| !d.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
 /// Returns `true` when `DEJA_NO_DAEMON` is set to a truthy value (`1`, `true`, `yes`,
 /// case-insensitive).
 #[must_use]

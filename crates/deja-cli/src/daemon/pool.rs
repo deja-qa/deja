@@ -278,6 +278,18 @@ struct PoolLifecycle {
     shutting_down: bool,
 }
 
+/// Result of [`DriverPool::release_idle_device`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReleaseIdleOutcome {
+    /// An idle pooled driver for the device was shut down.
+    Released,
+    /// No pooled driver for the device.
+    NotPooled,
+    /// The device is leased (or a lease is starting); nothing was changed.
+    Busy,
+}
+
 /// Shared pool of warm [`PlatformDriver`] instances managed by the daemon.
 pub struct DriverPool {
     factory: Arc<dyn DriverFactory>,
@@ -288,6 +300,9 @@ pub struct DriverPool {
     started_at: Instant,
     last_activity_ms: AtomicU64,
     shutdown_token: CancellationToken,
+    /// Idle-device releases whose driver teardown has not finished (DEJA-89); daemon shutdown
+    /// waits for them before reporting stopped.
+    in_flight_releases: AtomicUsize,
 }
 
 /// RAII ticket keeping `active_leases` incremented while a client is acquiring or holding a lease.
@@ -304,6 +319,17 @@ impl Drop for ActivityTicket {
             .unwrap_or_else(|p| p.into_inner());
         self.pool.active_leases.fetch_sub(1, Ordering::SeqCst);
         self.pool.touch_activity();
+    }
+}
+
+/// Counts one idle-device release until its driver teardown finishes.
+struct InFlightRelease {
+    pool: Arc<DriverPool>,
+}
+
+impl Drop for InFlightRelease {
+    fn drop(&mut self) {
+        self.pool.in_flight_releases.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -477,6 +503,7 @@ impl DriverPool {
             started_at: Instant::now(),
             last_activity_ms: AtomicU64::new(0),
             shutdown_token: CancellationToken::new(),
+            in_flight_releases: AtomicUsize::new(0),
         })
     }
 
@@ -510,7 +537,11 @@ impl DriverPool {
         if lc.shutting_down {
             return false;
         }
-        if self.active_leases.load(Ordering::SeqCst) == 0 && self.idle_elapsed() >= idle_timeout {
+        // An idle-device release in flight counts as activity (DEJA-89).
+        if self.active_leases.load(Ordering::SeqCst) == 0
+            && self.in_flight_releases.load(Ordering::SeqCst) == 0
+            && self.idle_elapsed() >= idle_timeout
+        {
             lc.shutting_down = true;
             self.shutdown_token.cancel();
             true
@@ -696,6 +727,98 @@ impl DriverPool {
         })
     }
 
+    /// Shut down the pooled driver for an iOS `device` if no client is leasing it, so a process
+    /// outside this daemon (for example a `--no-daemon` run) can take the simulator (DEJA-89).
+    /// Other platforms always get [`ReleaseIdleOutcome::Busy`] and are never touched.
+    ///
+    /// Takes every matching slot gate before evicting anything, so [`ReleaseIdleOutcome::Busy`]
+    /// always means nothing changed. Teardown runs in its own task that keeps the gates and an
+    /// in-flight count until the drivers are down, so neither an aborted request nor daemon
+    /// shutdown can cut it short; [`Self::shutdown_all_drivers`] waits for it.
+    pub async fn release_idle_device(
+        self: &Arc<Self>,
+        platform: &str,
+        device: &str,
+    ) -> ReleaseIdleOutcome {
+        // Only iOS: one slot per simulator, so the device-wide check cannot race a lease that
+        // creates a new slot for another configuration (Web can have several per device).
+        if platform != "ios" {
+            return ReleaseIdleOutcome::Busy;
+        }
+        let in_flight = {
+            let lc = self.lifecycle.lock().unwrap_or_else(|p| p.into_inner());
+            if lc.shutting_down {
+                // Shutdown is already stopping every pooled driver.
+                return ReleaseIdleOutcome::NotPooled;
+            }
+            self.in_flight_releases.fetch_add(1, Ordering::SeqCst);
+            self.touch_activity();
+            InFlightRelease {
+                pool: Arc::clone(self),
+            }
+        };
+
+        let normalized = match platform {
+            "ios" => device.trim().to_ascii_uppercase(),
+            _ => device.trim().to_string(),
+        };
+        let slots: Vec<Arc<DeviceSlot>> = {
+            let map = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+            map.iter()
+                .filter(|(k, _)| k.platform == platform && k.device == normalized)
+                .map(|(_, v)| Arc::clone(v))
+                .collect()
+        };
+        let mut guards = Vec::with_capacity(slots.len());
+        for slot in &slots {
+            match Arc::clone(&slot.state).try_lock_owned() {
+                Ok(guard) => guards.push(guard),
+                Err(_) => return ReleaseIdleOutcome::Busy,
+            }
+        }
+
+        let mut drivers = Vec::new();
+        for (slot, guard) in slots.iter().zip(guards.iter_mut()) {
+            if let Some(entry) = guard.entry.take() {
+                let mut snap = slot.meta.lock().unwrap_or_else(|p| p.into_inner());
+                snap.driver = None;
+                snap.leased = false;
+                snap.lease_id = None;
+                snap.last_activity = Instant::now();
+                drivers.push(entry.driver);
+            }
+        }
+        if drivers.is_empty() {
+            return ReleaseIdleOutcome::NotPooled;
+        }
+
+        let teardown = tokio::spawn(async move {
+            // Hold the slot gates until each driver (and its simulator lock) is fully down, so no
+            // lease can recreate one on this device in between.
+            let _gates = guards;
+            let _in_flight = in_flight;
+            // Concurrently, so a device with several slots (Web configurations) is down within
+            // one shutdown budget, inside the client deadline and daemon shutdown's wait.
+            let mut set = tokio::task::JoinSet::new();
+            for driver in drivers {
+                set.spawn(async move {
+                    shutdown_driver_bounded(&driver, DRIVER_SHUTDOWN_TIMEOUT).await;
+                });
+            }
+            while set.join_next().await.is_some() {}
+        });
+        let _ = teardown.await;
+        self.touch_activity();
+        ReleaseIdleOutcome::Released
+    }
+
+    async fn wait_for_in_flight_releases(&self, budget: Duration) {
+        let deadline = Instant::now() + budget;
+        while self.in_flight_releases.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// Snapshot live pool status without ever blocking on active device leases.
     #[must_use]
     pub fn status_report(
@@ -791,6 +914,10 @@ impl DriverPool {
                 stopped = stopped.saturating_add(count);
             }
         }
+        // An idle-device release may still be tearing a driver down; its slot was empty above.
+        // No new release can start once `mark_shutting_down` has run.
+        self.wait_for_in_flight_releases(DRIVER_SHUTDOWN_TIMEOUT + Duration::from_secs(1))
+            .await;
         stopped
     }
 }

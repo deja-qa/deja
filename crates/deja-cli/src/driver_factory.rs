@@ -374,6 +374,9 @@ impl DriverFactory for RealDriverFactory {
                         .clone()
                         .or_else(default_crash_report_dir);
                     cfg.auto_boot_simulator = true;
+                    // DEJA-89: free the simulator from an idle daemon (or say who holds it)
+                    // before attaching, rather than failing mid-run on its lock.
+                    crate::sim_lock::preflight_simulator_lock(&ctx.device, cancel).await?;
                     let driver = IosDriver::new(cfg).map_err(|err| {
                         DriverFactoryError::UnsupportedOrConfig(format!(
                             "failed to initialize iOS driver: {err}"

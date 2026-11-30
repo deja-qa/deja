@@ -28,9 +28,11 @@ pub use driver::{
 pub use error::{IosDriverError, Result};
 pub use process::{
     ManagedXcodebuild, RUNNER_BUNDLE_ID, RUNNER_HOST_BUNDLE_ID, RUNNER_XCTRUNNER_BUNDLE_ID,
-    SimulatorLockGuard, acquire_simulator_lock, acquire_simulator_lock_in_dir,
+    SimulatorLockGuard, SimulatorLockHolder, acquire_simulator_lock, acquire_simulator_lock_in_dir,
     find_xcodebuild_test_pids_for_session, find_xcodebuild_test_pids_for_udid,
-    resolve_simulator_locks_dir, send_sigterm_to_pid, sweep_xcodebuild_for_session, validate_udid,
+    read_simulator_lock_holder, read_simulator_lock_holder_in_dir, resolve_simulator_locks_dir,
+    send_sigterm_to_pid, set_simulator_lock_owner_note, sweep_xcodebuild_for_session,
+    validate_udid,
 };
 pub use runner::{IosRunnerConfig, IosRunnerSession};
 pub use simctl::{
