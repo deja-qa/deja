@@ -430,6 +430,9 @@ Checkpoints change speed, never outcomes:
 - Verification compares element types, identifiers, labels, values, and enabled, checked, and
   selected state, and waits up to 10 s for splash or loading screens to pass.
 
+A prefix is never checkpointed when it clears the keychain, launches the app more than once, or
+takes screenshots, since a hit could not reproduce those.
+
 Not covered yet: Android and Web, `deja mcp`, flows with `onFlowStart`, and a `runFlow` with `when`
 or `optional`. Human output prints one `Checkpoint ...` line on stderr. Reports and `deja-summary`
 are unchanged.

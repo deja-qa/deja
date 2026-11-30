@@ -24,9 +24,9 @@ use crate::backoff::{PollSchedule, SettleTracker};
 use crate::capabilities::{DriverCapability, VisibleContext};
 use crate::checkpoint::{
     ActiveCheckpoint, ActivePhase, AttemptAbort, AttemptInfo, AttemptMode, CheckpointReport,
-    CheckpointSettings, CheckpointStatus, CheckpointStore, KeyInputs, Lookup, STATE_DIR,
-    checkpoint_key, flow_clears_keychain, match_prefix, ready_manifest, relaunch_steps,
-    screen_signature, snapshot_subflow_files, steps_clear_keychain,
+    CheckpointSettings, CheckpointStatus, CheckpointStore, KeyInputs, Lookup, PrefixAudit,
+    STATE_DIR, ScreenMatch, checkpoint_key, match_prefix, ready_manifest, relaunch_steps,
+    screen_signature, snapshot_subflow_files,
 };
 use crate::classifier::{
     ClassificationInput, FailedStepContext, FailureClassifier, StepFailureKind,
@@ -676,6 +676,11 @@ impl FlowExecutor {
                 }
                 (Some(AttemptAbort::CreateFailed(reason)), _) => {
                     fallback_reason = Some(reason.clone());
+                    Some(AttemptMode::Off)
+                }
+                (Some(AttemptAbort::Inconclusive), _) => {
+                    fallback_reason =
+                        Some("the screen could not be read to verify the checkpoint".to_string());
                     Some(AttemptMode::Off)
                 }
                 (Some(AttemptAbort::OutOfTime), _) => {
@@ -1402,13 +1407,11 @@ impl FlowExecutor {
             }
         };
 
-        // Snapshots exclude the keychain, so a prefix that clears it anywhere (root prefix
-        // steps, the subflow, nested flows, or their hooks) is replayed cold.
-        let mut clears_keychain = steps_clear_keychain(&flow.steps[..shape.prefix_len]);
+        // Reject prefixes a hit cannot reproduce: keychain clearing, extra launches with other
+        // options, or screenshots. Checked over the root prefix steps and every reached flow.
+        let mut audit = PrefixAudit::default();
+        audit.add_steps(&flow.steps[..shape.prefix_len]);
         for path in files.keys() {
-            if clears_keychain {
-                break;
-            }
             let bytes = match self.config.closure_snapshot {
                 Some(ref snapshot) => snapshot.get(path).cloned(),
                 None => fs::read(state.canonical_workspace.join(path)).ok(),
@@ -1416,14 +1419,11 @@ impl FlowExecutor {
             if let Some(bytes) = bytes
                 && let Ok(parsed) = parse_flow(&String::from_utf8_lossy(&bytes))
             {
-                clears_keychain = flow_clears_keychain(&parsed);
+                audit.add_flow(&parsed);
             }
         }
-        if clears_keychain {
-            ineligible(
-                state,
-                "the prefix clears the keychain, which checkpoints do not save".to_string(),
-            );
+        if let Some(reason) = audit.ineligible_reason() {
+            ineligible(state, reason.to_string());
             return None;
         }
 
@@ -1660,11 +1660,17 @@ impl FlowExecutor {
                 if cancel.is_cancelled() {
                     return Err(self.checkpoint_cancelled(state));
                 }
-                if matched {
-                    state.checkpoint_info.set(CheckpointStatus::Hit, None);
-                    Ok(())
-                } else {
-                    Err(self.checkpoint_abort(state, AttemptAbort::VerifyMismatch))
+                match matched {
+                    ScreenMatch::Matched => {
+                        state.checkpoint_info.set(CheckpointStatus::Hit, None);
+                        Ok(())
+                    }
+                    ScreenMatch::Mismatch => {
+                        Err(self.checkpoint_abort(state, AttemptAbort::VerifyMismatch))
+                    }
+                    ScreenMatch::Inconclusive => {
+                        Err(self.checkpoint_abort(state, AttemptAbort::Inconclusive))
+                    }
                 }
             }
             ActivePhase::Create { relaunch_steps } => {
@@ -1744,7 +1750,7 @@ impl FlowExecutor {
                     return Err(self.checkpoint_cancelled(state));
                 }
                 match matched {
-                    true => {
+                    ScreenMatch::Matched => {
                         match store.commit(
                             &active.key,
                             &staging,
@@ -1757,7 +1763,12 @@ impl FlowExecutor {
                         }
                         Ok(())
                     }
-                    false => {
+                    ScreenMatch::Inconclusive => {
+                        // Not remembered: the driver may recover on a later run.
+                        CheckpointStore::discard(&staging);
+                        Err(self.checkpoint_abort(state, AttemptAbort::Inconclusive))
+                    }
+                    ScreenMatch::Mismatch => {
                         CheckpointStore::discard(&staging);
                         let reason = "relaunching with the saved state lands on a different screen";
                         store.mark_unverifiable(&active.key, &active.app_id, reason);
@@ -1790,6 +1801,8 @@ impl FlowExecutor {
             )
             .await
             {
+                // A truncated capture omits part of the screen, so it never counts as settled.
+                Ok(Ok(hierarchy)) if hierarchy.truncated => previous = None,
                 Ok(Ok(hierarchy)) => {
                     let signature = screen_signature(&hierarchy);
                     if previous.as_deref() == Some(signature.as_str()) {
@@ -1811,47 +1824,57 @@ impl FlowExecutor {
     }
 
     /// Polls until the screen signature equals `expected`, tolerating hierarchy errors and
-    /// intermediate screens such as a splash or loading state after a relaunch. Returns
-    /// `false` when it never matches within [`CheckpointSettings::verify_wait`].
+    /// intermediate screens such as a splash or loading state after a relaunch. Truncated
+    /// captures never match. Returns [`ScreenMatch::Inconclusive`] when no complete screen was
+    /// read within [`CheckpointSettings::verify_wait`].
     async fn wait_for_screen_signature<D: PlatformDriver + ?Sized>(
         &self,
         driver: &D,
         app_id: &str,
         expected: &str,
         cancel: &CancellationToken,
-    ) -> bool {
+    ) -> ScreenMatch {
         let wait = self
             .config
             .checkpoints
             .as_ref()
             .map_or(CheckpointSettings::DEFAULT_VERIFY_WAIT, |s| s.verify_wait);
         let deadline = Instant::now() + wait;
+        let mut saw_complete_screen = false;
         loop {
             if cancel.is_cancelled() {
-                return false;
+                return ScreenMatch::Inconclusive;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return false;
+                break;
             }
             if let Ok(Ok(hierarchy)) = tokio::time::timeout(
                 remaining,
                 driver.hierarchy(app_id, self.config.include_system_ui, None, cancel),
             )
             .await
-                && screen_signature(&hierarchy) == expected
+                && !hierarchy.truncated
             {
-                return true;
+                saw_complete_screen = true;
+                if screen_signature(&hierarchy) == expected {
+                    return ScreenMatch::Matched;
+                }
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return false;
+                break;
             }
             tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return false,
+                _ = cancel.cancelled() => return ScreenMatch::Inconclusive,
                 _ = tokio::time::sleep(CHECKPOINT_POLL_INTERVAL.min(remaining)) => {}
             }
+        }
+        if saw_complete_screen {
+            ScreenMatch::Mismatch
+        } else {
+            ScreenMatch::Inconclusive
         }
     }
 

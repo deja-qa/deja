@@ -100,6 +100,8 @@ pub(crate) enum AttemptAbort {
     CreateFailed(String),
     /// The flow timeout fired during checkpoint work; replay cold with a fresh timeout.
     OutOfTime,
+    /// The screen could not be read to verify; replay cold and keep the checkpoint.
+    Inconclusive,
 }
 
 /// Per-attempt checkpoint bookkeeping returned with the attempt outcome.
@@ -258,30 +260,71 @@ pub(crate) fn relaunch_steps(
     })]
 }
 
-/// `true` when `steps` (including inline `runFlow`/`retry`/`repeat` bodies) clear the
-/// keychain. Snapshots do not include the keychain, so such prefixes cannot be checkpointed.
-pub(crate) fn steps_clear_keychain(steps: &[FlowStep]) -> bool {
-    steps.iter().any(|step| match step {
-        FlowStep::ClearKeychain => true,
-        FlowStep::LaunchApp(launch) => launch.clear_keychain,
-        FlowStep::RunFlow(RunFlowStep {
-            target: RunFlowTarget::Commands(cmds),
-            ..
-        }) => steps_clear_keychain(cmds),
-        FlowStep::Retry(retry) => match &retry.target {
-            RunFlowTarget::Commands(cmds) => steps_clear_keychain(cmds),
-            RunFlowTarget::File(_) => false,
-        },
-        FlowStep::Repeat(repeat) => steps_clear_keychain(&repeat.commands),
-        _ => false,
-    })
+/// What a prefix does that a checkpoint hit could not reproduce, collected over the root prefix
+/// steps and every flow file the prefix reaches (steps, inline bodies, and header hooks).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PrefixAudit {
+    /// `launchApp` steps; a hit only reproduces the single clean launch's options.
+    pub launches: usize,
+    /// Snapshots exclude the keychain.
+    pub clears_keychain: bool,
+    /// A hit would skip the screenshots and their artifacts.
+    pub screenshots: bool,
 }
 
-/// `true` when a parsed flow clears the keychain in its steps or header hooks.
-pub(crate) fn flow_clears_keychain(flow: &ParsedFlow) -> bool {
-    steps_clear_keychain(&flow.steps)
-        || steps_clear_keychain(&flow.header.on_flow_start)
-        || steps_clear_keychain(&flow.header.on_flow_complete)
+impl PrefixAudit {
+    pub fn add_steps(&mut self, steps: &[FlowStep]) {
+        for step in steps {
+            match step {
+                FlowStep::ClearKeychain => self.clears_keychain = true,
+                FlowStep::LaunchApp(launch) => {
+                    self.launches += 1;
+                    self.clears_keychain |= launch.clear_keychain;
+                }
+                FlowStep::TakeScreenshot(_) => self.screenshots = true,
+                FlowStep::RunFlow(RunFlowStep {
+                    target: RunFlowTarget::Commands(cmds),
+                    ..
+                }) => self.add_steps(cmds),
+                FlowStep::Retry(retry) => {
+                    if let RunFlowTarget::Commands(cmds) = &retry.target {
+                        self.add_steps(cmds);
+                    }
+                }
+                FlowStep::Repeat(repeat) => self.add_steps(&repeat.commands),
+                _ => {}
+            }
+        }
+    }
+
+    pub fn add_flow(&mut self, flow: &ParsedFlow) {
+        self.add_steps(&flow.steps);
+        self.add_steps(&flow.header.on_flow_start);
+        self.add_steps(&flow.header.on_flow_complete);
+    }
+
+    /// Why the prefix cannot be checkpointed, if it cannot.
+    pub fn ineligible_reason(&self) -> Option<&'static str> {
+        if self.clears_keychain {
+            Some("the prefix clears the keychain, which checkpoints do not save")
+        } else if self.launches > 1 {
+            Some("the prefix launches the app more than once")
+        } else if self.screenshots {
+            Some("the prefix takes screenshots, which every run must produce")
+        } else {
+            None
+        }
+    }
+}
+
+/// Result of waiting for a relaunched screen to match a recorded signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScreenMatch {
+    Matched,
+    /// Complete screens were read and none matched.
+    Mismatch,
+    /// No complete (non-truncated) screen could be read, so nothing is known.
+    Inconclusive,
 }
 
 /// Inputs that make up a checkpoint key.
@@ -738,10 +781,14 @@ mod tests {
     }
 
     #[test]
-    fn keychain_clearing_anywhere_in_a_flow_is_detected() {
-        assert!(!flow_clears_keychain(&parse(
-            "appId: a\n---\n- launchApp:\n    clearState: true\n- tapOn: X\n"
-        )));
+    fn prefix_audit_finds_keychain_extra_launches_and_screenshots_anywhere() {
+        let audit = |yaml: &str| {
+            let mut a = PrefixAudit::default();
+            a.add_flow(&parse(yaml));
+            a
+        };
+        let clean = audit("appId: a\n---\n- launchApp:\n    clearState: true\n- tapOn: X\n");
+        assert_eq!(clean.ineligible_reason(), None);
         for yaml in [
             "appId: a\n---\n- clearKeychain\n",
             "appId: a\n---\n- tapOn: X\n- launchApp:\n    clearKeychain: true\n",
@@ -749,8 +796,16 @@ mod tests {
             "appId: a\n---\n- repeat:\n    times: 2\n    commands:\n      - clearKeychain\n",
             "appId: a\nonFlowComplete:\n  - clearKeychain\n---\n- tapOn: X\n",
         ] {
-            assert!(flow_clears_keychain(&parse(yaml)), "should detect: {yaml}");
+            assert!(audit(yaml).clears_keychain, "should detect: {yaml}");
         }
+        let relaunching = audit(
+            "appId: a\n---\n- launchApp:\n    clearState: true\n- runFlow:\n    commands:\n      - launchApp:\n          arguments:\n            mode: b\n",
+        );
+        assert_eq!(relaunching.launches, 2);
+        assert!(relaunching.ineligible_reason().is_some());
+        let shooting = audit("appId: a\nonFlowStart:\n  - takeScreenshot: s\n---\n- tapOn: X\n");
+        assert!(shooting.screenshots);
+        assert!(shooting.ineligible_reason().is_some());
     }
 
     #[test]

@@ -57,6 +57,10 @@ struct Model {
     fail_relaunches: usize,
     /// App ids passed to `hierarchy`, in order.
     hierarchy_apps: Vec<String>,
+    /// After a non-clean launch, hierarchy reads fail (`Some(false)`) or come back truncated
+    /// (`Some(true)`) until the next clean launch.
+    unreadable_after_relaunch: Option<bool>,
+    unreadable: Option<bool>,
     /// Delay inside `restore_app_state` (a large snapshot).
     restore_delay: Option<Duration>,
     logins: usize,
@@ -205,6 +209,7 @@ impl PlatformDriver for AppModel {
                 m.logged_in = false;
                 m.restored = false;
                 m.loading_left = 0;
+                m.unreadable = None;
                 m.clean_launches += 1;
             } else {
                 m.relaunches += 1;
@@ -212,6 +217,7 @@ impl PlatformDriver for AppModel {
                     m.logged_in = false;
                 }
                 m.loading_left = m.loading_polls_after_relaunch;
+                m.unreadable = m.unreadable_after_relaunch;
             }
             m.running = true;
             m.screen = if m.logged_in { "Home" } else { "Login" }.to_string();
@@ -270,6 +276,16 @@ impl PlatformDriver for AppModel {
         _known_hash: Option<&'a str>,
         _c: &'a CancellationToken,
     ) -> DriverFuture<'a, UiHierarchy> {
+        let unreadable = self.with(|m| m.unreadable);
+        if unreadable == Some(false) {
+            return Box::pin(async {
+                Err(deja_flow::DriverError::Transport {
+                    operation: "hierarchy".to_string(),
+                    detail: "simulated outage".to_string(),
+                    transient: true,
+                })
+            });
+        }
         let label = self.with(|m| {
             m.hierarchy_apps.push(_app_id.to_string());
             if !m.running {
@@ -286,7 +302,7 @@ impl PlatformDriver for AppModel {
                 app_id: "app.test".to_string(),
                 state: "running_foreground".to_string(),
                 viewport: Some(UiSize::new(390.0, 844.0)),
-                truncated: false,
+                truncated: unreadable == Some(true),
                 hierarchy_hash: String::new(),
                 unchanged: false,
                 nodes: vec![screen_node(&label)],
@@ -785,4 +801,40 @@ async fn a_flow_timeout_during_restore_replays_cold_and_keeps_the_checkpoint() {
         CheckpointStatus::Hit,
         "running out of time must not delete a good checkpoint"
     );
+}
+
+#[tokio::test]
+async fn a_prefix_that_launches_again_is_ineligible() {
+    let login = "appId: app.test\n---\n- inputText: login\n- launchApp:\n    arguments:\n      mode: b\n- assertVisible: Home\n";
+    let fx = Fixture::new(ROOT_LAUNCH_THEN_RUN, login);
+    let driver = AppModel::new();
+    let outcome = fx.run(&driver, true).await;
+    assert!(outcome.passed, "{:?}", outcome.failed_step);
+    assert_eq!(status(&outcome), CheckpointStatus::Ineligible);
+    driver.with(|m| assert_eq!(m.snapshots, 0));
+}
+
+#[tokio::test]
+async fn an_unreadable_or_truncated_screen_is_inconclusive_not_unverifiable() {
+    for truncated in [false, true] {
+        let fx = Fixture::new(ROOT_LAUNCH_THEN_RUN, LOGIN_PLAIN);
+        let driver = AppModel::new();
+        driver.with(|m| m.unreadable_after_relaunch = Some(truncated));
+        let first = fx.run(&driver, true).await;
+        assert!(first.passed, "{:?}", first.failed_step);
+        assert_eq!(
+            status(&first),
+            CheckpointStatus::Replayed,
+            "{:?}",
+            first.checkpoint
+        );
+
+        // Once the driver recovers, the prefix is still eligible (not remembered as unverifiable).
+        driver.with(|m| m.unreadable_after_relaunch = None);
+        assert_eq!(
+            status(&fx.run(&driver, true).await),
+            CheckpointStatus::Created,
+            "truncated={truncated}"
+        );
+    }
 }
