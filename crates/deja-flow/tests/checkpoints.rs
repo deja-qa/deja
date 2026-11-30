@@ -61,6 +61,10 @@ struct Model {
     /// (`Some(true)`) until the next clean launch.
     unreadable_after_relaunch: Option<bool>,
     unreadable: Option<bool>,
+    /// The app keeps its session in the (simulator-wide) keychain, not in its containers.
+    session_in_keychain: bool,
+    keychain_session: bool,
+    keychain_clears: usize,
     /// Delay inside `restore_app_state` (a large snapshot).
     restore_delay: Option<Duration>,
     logins: usize,
@@ -220,7 +224,8 @@ impl PlatformDriver for AppModel {
                 m.unreadable = m.unreadable_after_relaunch;
             }
             m.running = true;
-            m.screen = if m.logged_in { "Home" } else { "Login" }.to_string();
+            let signed_in = m.logged_in && (!m.session_in_keychain || m.keychain_session);
+            m.screen = if signed_in { "Home" } else { "Login" }.to_string();
         });
         ok()
     }
@@ -248,6 +253,10 @@ impl PlatformDriver for AppModel {
     }
 
     fn clear_keychain<'a>(&'a self, _c: &'a CancellationToken) -> DriverFuture<'a, ()> {
+        self.with(|m| {
+            m.keychain_session = false;
+            m.keychain_clears += 1;
+        });
         ok()
     }
 
@@ -354,6 +363,7 @@ impl PlatformDriver for AppModel {
             if text == "login" {
                 m.logins += 1;
                 m.logged_in = true;
+                m.keychain_session = true;
                 m.screen = "Home".to_string();
             } else if text == "break" && m.break_restored_state && m.restored {
                 m.screen = "Broken".to_string();
@@ -837,4 +847,31 @@ async fn an_unreadable_or_truncated_screen_is_inconclusive_not_unverifiable() {
             "truncated={truncated}"
         );
     }
+}
+
+#[tokio::test]
+async fn an_app_with_its_session_in_the_keychain_is_never_checkpointed() {
+    let fx = Fixture::new(ROOT_LAUNCH_THEN_RUN, LOGIN_PLAIN);
+    let driver = AppModel::new();
+    driver.with(|m| m.session_in_keychain = true);
+    for _ in 0..2 {
+        let outcome = fx.run(&driver, true).await;
+        assert!(outcome.passed, "{:?}", outcome.failed_step);
+        assert_eq!(
+            status(&outcome),
+            CheckpointStatus::Replayed,
+            "{:?}",
+            outcome.checkpoint
+        );
+    }
+    driver.with(|m| {
+        assert_eq!(
+            m.restores, 0,
+            "a keychain-backed session must never be restored"
+        );
+        assert_eq!(
+            m.snapshots, 1,
+            "remembered as not checkpointable after one attempt"
+        );
+    });
 }

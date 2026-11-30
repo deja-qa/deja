@@ -417,8 +417,12 @@ Checkpoints change speed, never outcomes:
   replays cold. Environment values are hashed, never stored.
 - A screen mismatch after restoring, or any failure in a run that used a checkpoint, discards the
   checkpoint and replays the whole flow cold; that replay decides the result.
-- A prefix whose relaunch lands on a different screen (for example a session kept in the keychain,
-  which is not saved) is remembered as not checkpointable and always replays cold.
+- Snapshots never include the keychain. Every relaunch on saved state (when creating and when
+  restoring) first clears the simulator's keychain, which is simulator-wide, so a session left by
+  another run can never stand in for the saved one. An app that keeps its session in the keychain
+  therefore lands on a different screen and is never checkpointed.
+- A prefix whose relaunch lands on a different screen is remembered as not checkpointable and always
+  replays cold.
 - `--verify` and `deja remember` always replay cold.
 - A hit skips the prefix's own steps and assertions. They passed cold on this exact build when the
   checkpoint was created, so a checkpoint never hides a change in your app. It can hide a change

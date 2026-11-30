@@ -1382,6 +1382,18 @@ impl FlowExecutor {
                 return None;
             }
         };
+        // Snapshots exclude the keychain, so every relaunch on saved state runs with a cleared
+        // keychain; that needs a driver that can clear it.
+        if !driver
+            .capabilities()
+            .supports(DriverCapability::ClearKeychain)
+        {
+            state.checkpoint_info.set(
+                CheckpointStatus::Unsupported,
+                Some("the driver cannot clear the keychain".to_string()),
+            );
+            return None;
+        }
 
         let files = if let Some(ref snapshot) = self.config.closure_snapshot {
             snapshot_subflow_files(snapshot, rel_key)
@@ -1517,6 +1529,20 @@ impl FlowExecutor {
                     state_dir,
                 },
             ) => {
+                // Clear the keychain first so a session another run left behind can never stand
+                // in for the restored one; an app whose session lives in the keychain then
+                // fails verification and replays cold.
+                if let Err(err) = driver.clear_keychain(cancel).await {
+                    if cancel.is_cancelled() {
+                        state.checkpoint_info.abort = Some(AttemptAbort::OutOfTime);
+                    } else {
+                        state.checkpoint_info.set(
+                            CheckpointStatus::Replayed,
+                            Some(self.scrub(&format!("clearing the keychain failed: {err}"))),
+                        );
+                    }
+                    return None;
+                }
                 match driver.restore_app_state(&app_id, &state_dir, cancel).await {
                     Ok(()) => {
                         // From here the app runs on restored state, so any failure reruns cold.
@@ -1718,6 +1744,16 @@ impl FlowExecutor {
                     // Not remembered: a failed copy may be transient. The app was stopped, so
                     // the attempt is replayed cold.
                     let reason = self.scrub(&format!("snapshotting app state failed: {err}"));
+                    return Err(self.checkpoint_abort(state, AttemptAbort::CreateFailed(reason)));
+                }
+                // Relaunch exactly as a hit will: on saved state with a cleared keychain, so an
+                // app that keeps its session in the keychain is never checkpointed.
+                if let Err(err) = driver.clear_keychain(cancel).await {
+                    CheckpointStore::discard(&staging);
+                    if cancel.is_cancelled() {
+                        return Err(self.checkpoint_cancelled(state));
+                    }
+                    let reason = self.scrub(&format!("clearing the keychain failed: {err}"));
                     return Err(self.checkpoint_abort(state, AttemptAbort::CreateFailed(reason)));
                 }
                 state.last_hierarchy = None;

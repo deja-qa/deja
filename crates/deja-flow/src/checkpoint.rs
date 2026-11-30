@@ -386,48 +386,47 @@ fn hex(bytes: &[u8]) -> String {
 /// Stable signature of what a screen shows, used to verify that a relaunch on saved state lands
 /// where the prefix ended.
 ///
-/// Only elements with an identifier or label count, in tree order, with everything the selector
+/// Covers labelled elements and all their ancestors, in tree order, with everything the selector
 /// engine can read: type, identifier, label, title, value, placeholder, on-screen, focused,
-/// enabled, checked, selected and hittable state, rounded frames, and the nearest counted
-/// ancestor. Empty container nodes are ignored, since a dismissed keyboard can leave empty
-/// windows behind; anything else that differs replays cold.
+/// enabled, checked, selected and hittable state, rounded frames, and the direct parent.
+/// Subtrees without any labelled element are ignored, since a dismissed keyboard can leave
+/// empty windows behind; anything else that differs replays cold.
 pub(crate) fn screen_signature(hierarchy: &UiHierarchy) -> String {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
-    let included =
-        |node: &crate::driver::UiNode| !(node.identifier.is_empty() && node.label.is_empty());
     let by_index: HashMap<usize, &crate::driver::UiNode> =
         hierarchy.nodes.iter().map(|n| (n.index, n)).collect();
-    // Position of each included node in signature order, so structure is compared through
-    // included ancestors only and empty containers cannot shift it.
+    // Keep every labelled node and all of its ancestors, so direct parent/child relationships
+    // (which `childOf`/`containsChild` selectors read) are compared exactly. Only subtrees with
+    // no labelled node at all, such as windows a dismissed keyboard leaves behind, are dropped.
+    let mut kept: HashSet<usize> = HashSet::new();
+    for node in &hierarchy.nodes {
+        if node.identifier.is_empty() && node.label.is_empty() {
+            continue;
+        }
+        let mut cursor = Some(node.index);
+        let mut hops = 0usize;
+        while let Some(idx) = cursor {
+            if !kept.insert(idx) || hops > hierarchy.nodes.len() {
+                break;
+            }
+            hops += 1;
+            cursor = by_index.get(&idx).and_then(|n| n.parent_index);
+        }
+    }
     let positions: HashMap<usize, u64> = hierarchy
         .nodes
         .iter()
-        .filter(|n| included(n))
+        .filter(|n| kept.contains(&n.index))
         .enumerate()
         .map(|(pos, n)| (n.index, pos as u64))
         .collect();
-    let nearest_included_ancestor = |node: &crate::driver::UiNode| -> u64 {
-        let mut cursor = node.parent_index;
-        let mut hops = 0usize;
-        while let Some(idx) = cursor {
-            if let Some(pos) = positions.get(&idx) {
-                return *pos;
-            }
-            hops += 1;
-            if hops > hierarchy.nodes.len() {
-                break;
-            }
-            cursor = by_index.get(&idx).and_then(|n| n.parent_index);
-        }
-        u64::MAX
-    };
     let rect = |r: &crate::driver::UiRect| -> [i64; 4] {
         [r.x, r.y, r.width, r.height].map(|v| v.round() as i64)
     };
 
     let mut hasher = Sha256::new();
-    for node in hierarchy.nodes.iter().filter(|n| included(n)) {
+    for node in hierarchy.nodes.iter().filter(|n| kept.contains(&n.index)) {
         let value = node.value.as_deref().unwrap_or("");
         let placeholder = node.placeholder_value.as_deref().unwrap_or("");
         for part in [
@@ -452,7 +451,11 @@ pub(crate) fn screen_signature(hierarchy: &UiHierarchy) -> String {
             u8::from(node.hittable),
             u8::from(node.visible_frame.is_some()),
         ]);
-        hasher.update(nearest_included_ancestor(node).to_le_bytes());
+        let parent = node
+            .parent_index
+            .and_then(|p| positions.get(&p).copied())
+            .unwrap_or(u64::MAX);
+        hasher.update(parent.to_le_bytes());
         for v in rect(&node.frame)
             .into_iter()
             .chain(node.visible_frame.as_ref().map(rect).into_iter().flatten())
@@ -999,6 +1002,16 @@ mod tests {
         let mut reparented = base.clone();
         reparented[3].parent_index = Some(2);
         assert_ne!(sig(reparented), reference);
+
+        // Inserting an unlabelled wrapper between a labelled node and its parent changes the
+        // direct-child structure, so it changes the signature.
+        let mut wrapped = base.clone();
+        let mut wrapper = node("Other", "", "");
+        wrapper.index = 9;
+        wrapper.parent_index = Some(1);
+        wrapped[3].parent_index = Some(9);
+        wrapped.insert(3, wrapper);
+        assert_ne!(sig(wrapped), reference);
         let mut toggled_hit = base.clone();
         toggled_hit[3].hittable = !toggled_hit[3].hittable;
         assert_ne!(sig(toggled_hit), reference);
