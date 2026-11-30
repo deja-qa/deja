@@ -786,9 +786,15 @@ impl DriverPool {
             // lease can recreate one on this device in between.
             let _gates = guards;
             let _in_flight = in_flight;
-            for driver in &drivers {
-                shutdown_driver_bounded(driver, DRIVER_SHUTDOWN_TIMEOUT).await;
+            // Concurrently, so a device with several slots (Web configurations) is down within
+            // one shutdown budget, inside the client deadline and daemon shutdown's wait.
+            let mut set = tokio::task::JoinSet::new();
+            for driver in drivers {
+                set.spawn(async move {
+                    shutdown_driver_bounded(&driver, DRIVER_SHUTDOWN_TIMEOUT).await;
+                });
             }
+            while set.join_next().await.is_some() {}
         });
         let _ = teardown.await;
         self.touch_activity();

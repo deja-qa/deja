@@ -2675,3 +2675,61 @@ async fn deja89_r1_daemon_shutdown_waits_for_in_flight_release_teardown() {
     );
     let _ = release.await;
 }
+
+#[tokio::test]
+async fn deja89_r2_multi_slot_release_tears_drivers_down_concurrently() {
+    let dir = ShortDaemonDir::new("d89-conc");
+    let paths = DaemonPaths::from_dir(dir.path().to_path_buf()).unwrap();
+    let factory = DaemonMockFactory::new(Arc::new(|_, _| DaemonMockDriver::new("web")));
+    let server = DaemonServer::bind(
+        paths.clone(),
+        Arc::clone(&factory) as Arc<dyn DriverFactory>,
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    let srv_cancel = CancellationToken::new();
+    let srv_handle = tokio::spawn(server.run(srv_cancel.clone()));
+    let df = DaemonDriverFactory::with_daemon_dir(
+        Arc::clone(&factory) as Arc<dyn DriverFactory>,
+        dir.path().to_path_buf(),
+        false,
+    );
+    let cancel = CancellationToken::new();
+    let ctx_a = sample_ctx("web", "chromium", "http://127.0.0.1:4174");
+    let mut ctx_b = ctx_a.clone();
+    ctx_b.screen_size = Some(json!("390x844"));
+    for ctx in [&ctx_a, &ctx_b] {
+        let d = df.create(ctx, &cancel).await.unwrap();
+        d.ensure_session(&cancel).await.unwrap();
+        d.shutdown().await.unwrap();
+    }
+    for d in factory.created_drivers.lock().unwrap().iter() {
+        d.shutdown_delay_ms.store(3_000, Ordering::SeqCst);
+    }
+
+    let control = DaemonClient::connect(&paths).await.unwrap();
+    let started = Instant::now();
+    assert_eq!(
+        control
+            .release_idle_device("web", "chromium", &cancel)
+            .await
+            .unwrap(),
+        ReleaseIdleOutcome::Released
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(5_000),
+        "two 3s teardowns must run concurrently (took {:?})",
+        started.elapsed()
+    );
+    let completed: usize = factory
+        .created_drivers
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|d| d.shutdown_completed.load(Ordering::SeqCst))
+        .sum();
+    assert_eq!(completed, 2);
+
+    srv_cancel.cancel();
+    srv_handle.await.unwrap();
+}

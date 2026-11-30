@@ -61,6 +61,9 @@ impl SimulatorLockGuard {
 
 impl Drop for SimulatorLockGuard {
     fn drop(&mut self) {
+        // Clear the holder record before unlocking so it never outlives this lock (an older Déjà
+        // taking the lock next would not rewrite it).
+        let _ = self.file.set_len(0);
         // Explicitly unlock the open file description before closing so concurrent `fork()`
         // calls in sibling threads cannot delay lock release until `O_CLOEXEC` runs at `exec`.
         let _ = self.file.unlock();
@@ -199,10 +202,21 @@ pub fn acquire_simulator_lock_in_dir(locks_dir: &Path, udid: &str) -> Result<Sim
         context: format!("open simulator lock {}", lock_path.display()),
         source,
     })?;
-    let is_regular = file.metadata().is_ok_and(|m| m.file_type().is_file());
-    if !is_regular {
+    let meta = file.metadata().map_err(|source| IosDriverError::Io {
+        context: format!("stat simulator lock {}", lock_path.display()),
+        source,
+    })?;
+    // A hard link would share its inode with another path that the holder record would overwrite.
+    #[cfg(unix)]
+    let single_link = {
+        use std::os::unix::fs::MetadataExt;
+        meta.nlink() == 1
+    };
+    #[cfg(not(unix))]
+    let single_link = true;
+    if !meta.file_type().is_file() || !single_link {
         return Err(IosDriverError::InvalidPath(format!(
-            "simulator lock is not a regular file: {}",
+            "simulator lock must be a regular, single-link file: {}",
             lock_path.display()
         )));
     }
@@ -960,8 +974,23 @@ mod tests {
             assert_eq!(std::fs::read(&target).unwrap(), b"keep");
         }
 
+        // A hard-linked `.lock` is refused and the other path's contents survive.
+        #[cfg(unix)]
+        {
+            let other = dir.join("shared.txt");
+            std::fs::write(&other, b"shared").unwrap();
+            let third = "CA555783-AC7E-46E3-B749-34F9499B2C2B";
+            std::fs::hard_link(&other, dir.join(format!("{third}.lock"))).unwrap();
+            assert!(acquire_simulator_lock_in_dir(&dir, third).is_err());
+            assert_eq!(std::fs::read(&other).unwrap(), b"shared");
+        }
+
         // An unparseable record (for example from an older Deja) reads as unknown.
         drop(guard);
+        assert!(
+            super::read_simulator_lock_holder_in_dir(&dir, TARGET_UDID).is_none(),
+            "the holder record is cleared on unlock"
+        );
         std::fs::write(dir.join(format!("{TARGET_UDID}.lock")), b"garbage").unwrap();
         assert!(super::read_simulator_lock_holder_in_dir(&dir, TARGET_UDID).is_none());
         let _ = std::fs::remove_dir_all(&dir);

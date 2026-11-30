@@ -32,13 +32,16 @@ pub enum ReleaseError {
     Cancelled,
     /// The daemon could not be reached or answered with an error.
     Failed(String),
+    /// The daemon now serving the recorded directory is not the process that holds the lock.
+    NotHolder,
 }
 
 /// Outcome of asking a daemon to release a device.
 pub type ReleaseResult = Result<ReleaseIdleOutcome, ReleaseError>;
 
 /// Checks `<locks_dir>/<udid>.lock` and, when an idle daemon holds it, asks that daemon to release
-/// the device through `release` (given the daemon directory), then waits for the lock.
+/// the device through `release` (given the daemon directory and the recorded holder PID, which
+/// `release` must match against the daemon it reaches), then waits for the lock.
 ///
 /// Returns `Ok(())` when the simulator is free (or the check itself cannot run, in which case the
 /// driver reports any real problem later), [`DriverFactoryError::Cancelled`] when `cancel` fires,
@@ -50,27 +53,31 @@ pub async fn preflight_simulator_lock_with<F, Fut>(
     release: F,
 ) -> Result<(), DriverFactoryError>
 where
-    F: FnOnce(PathBuf) -> Fut,
+    F: FnOnce(PathBuf, u32) -> Fut,
     Fut: Future<Output = ReleaseResult>,
 {
     if lock_is_free(locks_dir, udid) {
         return Ok(());
     }
     let holder = read_simulator_lock_holder_in_dir(locks_dir, udid);
-    let daemon_dir = holder
+    let daemon = holder
         .as_ref()
         .filter(|h| h.pid != std::process::id())
-        .and_then(|h| h.owner.as_deref())
-        .and_then(daemon_dir_from_lock_owner);
+        .and_then(|h| {
+            h.owner
+                .as_deref()
+                .and_then(daemon_dir_from_lock_owner)
+                .map(|dir| (dir, h.pid))
+        });
 
-    let Some(daemon_dir) = daemon_dir else {
+    let Some((daemon_dir, holder_pid)) = daemon else {
         return Err(busy_error(udid, holder.as_ref(), None));
     };
 
     let outcome = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(DriverFactoryError::Cancelled),
-        outcome = release(daemon_dir.clone()) => outcome,
+        outcome = release(daemon_dir.clone(), holder_pid) => outcome,
     };
     match outcome {
         Ok(ReleaseIdleOutcome::Released | ReleaseIdleOutcome::NotPooled) => {
@@ -90,6 +97,9 @@ where
             Some(DaemonState::Leased(&daemon_dir)),
         )),
         Err(ReleaseError::Cancelled) => Err(DriverFactoryError::Cancelled),
+        // A different daemon now serves that directory: never ask it to release or tell the user
+        // to stop it, since it does not own this simulator.
+        Err(ReleaseError::NotHolder) => Err(busy_error(udid, None, None)),
         Err(ReleaseError::Failed(_)) => Err(busy_error(
             udid,
             holder.as_ref(),
@@ -108,20 +118,28 @@ pub async fn preflight_simulator_lock(
     let Ok(locks_dir) = deja_driver_ios::resolve_simulator_locks_dir() else {
         return Ok(());
     };
-    preflight_simulator_lock_with(&locks_dir, udid, cancel, |daemon_dir| async move {
-        let paths = crate::daemon::paths::DaemonPaths::from_dir(daemon_dir)
-            .map_err(|err| ReleaseError::Failed(err.to_string()))?;
-        let client = crate::daemon::client::DaemonClient::connect(&paths)
-            .await
-            .map_err(|err| ReleaseError::Failed(err.to_string()))?;
-        client
-            .release_idle_device("ios", udid, cancel)
-            .await
-            .map_err(|err| match err {
-                deja_flow::DriverError::Cancelled => ReleaseError::Cancelled,
-                other => ReleaseError::Failed(other.to_string()),
-            })
-    })
+    preflight_simulator_lock_with(
+        &locks_dir,
+        udid,
+        cancel,
+        |daemon_dir, holder_pid| async move {
+            let paths = crate::daemon::paths::DaemonPaths::from_dir(daemon_dir)
+                .map_err(|err| ReleaseError::Failed(err.to_string()))?;
+            let client = crate::daemon::client::DaemonClient::connect(&paths)
+                .await
+                .map_err(|err| ReleaseError::Failed(err.to_string()))?;
+            if client.metadata().pid != holder_pid {
+                return Err(ReleaseError::NotHolder);
+            }
+            client
+                .release_idle_device("ios", udid, cancel)
+                .await
+                .map_err(|err| match err {
+                    deja_flow::DriverError::Cancelled => ReleaseError::Cancelled,
+                    other => ReleaseError::Failed(other.to_string()),
+                })
+        },
+    )
     .await
 }
 
@@ -134,7 +152,7 @@ pub async fn preflight_simulator_lock(
     let Ok(locks_dir) = deja_driver_ios::resolve_simulator_locks_dir() else {
         return Ok(());
     };
-    preflight_simulator_lock_with(&locks_dir, udid, cancel, |_| async {
+    preflight_simulator_lock_with(&locks_dir, udid, cancel, |_, _| async {
         Err(ReleaseError::Failed(
             "no daemon support on this platform".to_string(),
         ))
@@ -246,7 +264,7 @@ mod tests {
     #[tokio::test]
     async fn free_simulator_passes_without_asking_any_daemon() {
         let dir = temp_locks_dir("free");
-        preflight_simulator_lock_with(&dir, UDID, &CancellationToken::new(), |_| async {
+        preflight_simulator_lock_with(&dir, UDID, &CancellationToken::new(), |_, _| async {
             panic!("must not contact a daemon when the lock is free")
         })
         .await
@@ -259,7 +277,7 @@ mod tests {
         let dir = temp_locks_dir("idle");
         let guard = Mutex::new(Some(hold_as(&dir, 1, Some("deja-daemon:/tmp/dj-daemon"))));
         let asked = Mutex::new(None);
-        preflight_simulator_lock_with(&dir, UDID, &CancellationToken::new(), |daemon_dir| {
+        preflight_simulator_lock_with(&dir, UDID, &CancellationToken::new(), |daemon_dir, _| {
             *asked.lock().unwrap() = Some(daemon_dir);
             // The daemon shuts its idle driver down, which frees the simulator lock.
             guard.lock().unwrap().take();
@@ -278,11 +296,12 @@ mod tests {
     async fn leased_daemon_holder_yields_wait_or_stop_guidance() {
         let dir = temp_locks_dir("leased");
         let _guard = hold_as(&dir, 4242, Some("deja-daemon:/tmp/dj-daemon"));
-        let err = preflight_simulator_lock_with(&dir, UDID, &CancellationToken::new(), |_| async {
-            Ok(ReleaseIdleOutcome::Busy)
-        })
-        .await
-        .unwrap_err();
+        let err =
+            preflight_simulator_lock_with(&dir, UDID, &CancellationToken::new(), |_, _| async {
+                Ok(ReleaseIdleOutcome::Busy)
+            })
+            .await
+            .unwrap_err();
         let msg = message(err);
         assert!(
             msg.contains("in use by a run in the Déjà daemon (pid 4242"),
@@ -299,11 +318,12 @@ mod tests {
     async fn unreachable_daemon_holder_yields_stop_guidance() {
         let dir = temp_locks_dir("unreach");
         let _guard = hold_as(&dir, 4242, Some("deja-daemon:/tmp/dj-daemon"));
-        let err = preflight_simulator_lock_with(&dir, UDID, &CancellationToken::new(), |_| async {
-            Err(ReleaseError::Failed("connection refused".to_string()))
-        })
-        .await
-        .unwrap_err();
+        let err =
+            preflight_simulator_lock_with(&dir, UDID, &CancellationToken::new(), |_, _| async {
+                Err(ReleaseError::Failed("connection refused".to_string()))
+            })
+            .await
+            .unwrap_err();
         assert!(message(err).contains("that did not release it"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -312,19 +332,21 @@ mod tests {
     async fn non_daemon_and_unknown_holders_are_named_without_contacting_a_daemon() {
         let dir = temp_locks_dir("cli");
         let guard = hold_as(&dir, 777, None);
-        let err = preflight_simulator_lock_with(&dir, UDID, &CancellationToken::new(), |_| async {
-            panic!("a non-daemon holder must not be asked to release")
-        })
-        .await
-        .unwrap_err();
+        let err =
+            preflight_simulator_lock_with(&dir, UDID, &CancellationToken::new(), |_, _| async {
+                panic!("a non-daemon holder must not be asked to release")
+            })
+            .await
+            .unwrap_err();
         assert!(message(err).contains("another Déjà process (pid 777)"));
 
         std::fs::write(guard.lock_path(), b"not a record").unwrap();
-        let err = preflight_simulator_lock_with(&dir, UDID, &CancellationToken::new(), |_| async {
-            panic!("an unknown holder must not be asked to release")
-        })
-        .await
-        .unwrap_err();
+        let err =
+            preflight_simulator_lock_with(&dir, UDID, &CancellationToken::new(), |_, _| async {
+                panic!("an unknown holder must not be asked to release")
+            })
+            .await
+            .unwrap_err();
         assert!(message(err).contains("`deja daemon stop` releases it"));
         drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
@@ -336,7 +358,7 @@ mod tests {
         let _guard = hold_as(&dir, 4242, Some("deja-daemon:/tmp/dj daemon"));
         let cancel = CancellationToken::new();
         let c2 = cancel.clone();
-        let err = preflight_simulator_lock_with(&dir, UDID, &cancel, |_| async move {
+        let err = preflight_simulator_lock_with(&dir, UDID, &cancel, |_, _| async move {
             c2.cancel();
             std::future::pending::<ReleaseResult>().await
         })
@@ -344,11 +366,12 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, DriverFactoryError::Cancelled), "{err:?}");
 
-        let err = preflight_simulator_lock_with(&dir, UDID, &CancellationToken::new(), |_| async {
-            Err(ReleaseError::Cancelled)
-        })
-        .await
-        .unwrap_err();
+        let err =
+            preflight_simulator_lock_with(&dir, UDID, &CancellationToken::new(), |_, _| async {
+                Err(ReleaseError::Cancelled)
+            })
+            .await
+            .unwrap_err();
         assert!(matches!(err, DriverFactoryError::Cancelled), "{err:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -357,12 +380,38 @@ mod tests {
     async fn stop_guidance_shell_quotes_the_daemon_dir() {
         let dir = temp_locks_dir("quote");
         let _guard = hold_as(&dir, 4242, Some("deja-daemon:/tmp/dj daemon"));
-        let err = preflight_simulator_lock_with(&dir, UDID, &CancellationToken::new(), |_| async {
-            Ok(ReleaseIdleOutcome::Busy)
-        })
+        let err =
+            preflight_simulator_lock_with(&dir, UDID, &CancellationToken::new(), |_, _| async {
+                Ok(ReleaseIdleOutcome::Busy)
+            })
+            .await
+            .unwrap_err();
+        assert!(message(err).contains("DEJA_DAEMON_DIR='/tmp/dj daemon' deja daemon stop"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn replacement_daemon_is_treated_as_an_unknown_holder() {
+        let dir = temp_locks_dir("replaced");
+        let _guard = hold_as(&dir, 4242, Some("deja-daemon:/tmp/dj-daemon"));
+        let seen_pid = Mutex::new(0);
+        let err = preflight_simulator_lock_with(
+            &dir,
+            UDID,
+            &CancellationToken::new(),
+            |_, holder_pid| {
+                *seen_pid.lock().unwrap() = holder_pid;
+                async { Err(ReleaseError::NotHolder) }
+            },
+        )
         .await
         .unwrap_err();
-        assert!(message(err).contains("DEJA_DAEMON_DIR='/tmp/dj daemon' deja daemon stop"));
+        assert_eq!(*seen_pid.lock().unwrap(), 4242);
+        let msg = message(err);
+        assert!(
+            !msg.contains("DEJA_DAEMON_DIR="),
+            "must not point at the replacement daemon: {msg}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
