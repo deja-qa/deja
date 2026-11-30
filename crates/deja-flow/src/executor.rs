@@ -25,8 +25,8 @@ use crate::capabilities::{DriverCapability, VisibleContext};
 use crate::checkpoint::{
     ActiveCheckpoint, ActivePhase, AttemptAbort, AttemptInfo, AttemptMode, CheckpointReport,
     CheckpointSettings, CheckpointStatus, CheckpointStore, KeyInputs, Lookup, STATE_DIR,
-    checkpoint_key, match_prefix, ready_manifest, relaunch_steps, screen_signature,
-    snapshot_subflow_files,
+    checkpoint_key, flow_clears_keychain, match_prefix, ready_manifest, relaunch_steps,
+    screen_signature, snapshot_subflow_files, steps_clear_keychain,
 };
 use crate::classifier::{
     ClassificationInput, FailedStepContext, FailureClassifier, StepFailureKind,
@@ -1401,6 +1401,31 @@ impl FlowExecutor {
                 return None;
             }
         };
+
+        // Snapshots exclude the keychain, so a prefix that clears it anywhere (root prefix
+        // steps, the subflow, nested flows, or their hooks) is replayed cold.
+        let mut clears_keychain = steps_clear_keychain(&flow.steps[..shape.prefix_len]);
+        for path in files.keys() {
+            if clears_keychain {
+                break;
+            }
+            let bytes = match self.config.closure_snapshot {
+                Some(ref snapshot) => snapshot.get(path).cloned(),
+                None => fs::read(state.canonical_workspace.join(path)).ok(),
+            };
+            if let Some(bytes) = bytes
+                && let Ok(parsed) = parse_flow(&String::from_utf8_lossy(&bytes))
+            {
+                clears_keychain = flow_clears_keychain(&parsed);
+            }
+        }
+        if clears_keychain {
+            ineligible(
+                state,
+                "the prefix clears the keychain, which checkpoints do not save".to_string(),
+            );
+            return None;
+        }
 
         // Resolve the launch target in the scope the clean launch runs in during a cold replay.
         let app_id = {

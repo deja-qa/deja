@@ -967,8 +967,16 @@ fn confined_container_subdir(canonical_container: &Path, name: &str) -> Result<O
     Ok(Some(canonical_sub))
 }
 
+/// Creates one snapshot directory owner-only (`0700`): snapshots hold real app data such as
+/// sessions, whatever directory the caller put them in.
 fn create_checkpoint_dir(path: &Path) -> Result<()> {
-    std::fs::create_dir(path).map_err(|source| IosDriverError::Io {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path).map_err(|source| IosDriverError::Io {
         context: format!("create checkpoint directory {}", path.display()),
         source,
     })
@@ -2425,6 +2433,11 @@ exit 0
             .snapshot_app_state_cancellable(TEST_UDID, bundle, &snap, &cancel)
             .await
             .expect("snapshot app state");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&snap).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "the snapshot root must be owner-only");
+        }
 
         // Layout: data subdirs + group children without the metadata plist.
         assert_eq!(

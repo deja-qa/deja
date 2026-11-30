@@ -258,6 +258,32 @@ pub(crate) fn relaunch_steps(
     })]
 }
 
+/// `true` when `steps` (including inline `runFlow`/`retry`/`repeat` bodies) clear the
+/// keychain. Snapshots do not include the keychain, so such prefixes cannot be checkpointed.
+pub(crate) fn steps_clear_keychain(steps: &[FlowStep]) -> bool {
+    steps.iter().any(|step| match step {
+        FlowStep::ClearKeychain => true,
+        FlowStep::LaunchApp(launch) => launch.clear_keychain,
+        FlowStep::RunFlow(RunFlowStep {
+            target: RunFlowTarget::Commands(cmds),
+            ..
+        }) => steps_clear_keychain(cmds),
+        FlowStep::Retry(retry) => match &retry.target {
+            RunFlowTarget::Commands(cmds) => steps_clear_keychain(cmds),
+            RunFlowTarget::File(_) => false,
+        },
+        FlowStep::Repeat(repeat) => steps_clear_keychain(&repeat.commands),
+        _ => false,
+    })
+}
+
+/// `true` when a parsed flow clears the keychain in its steps or header hooks.
+pub(crate) fn flow_clears_keychain(flow: &ParsedFlow) -> bool {
+    steps_clear_keychain(&flow.steps)
+        || steps_clear_keychain(&flow.header.on_flow_start)
+        || steps_clear_keychain(&flow.header.on_flow_complete)
+}
+
 /// Inputs that make up a checkpoint key.
 pub(crate) struct KeyInputs<'a> {
     pub salt: &'a str,
@@ -313,9 +339,9 @@ fn hex(bytes: &[u8]) -> String {
 /// where the prefix ended.
 ///
 /// Only elements with an identifier or label count, in tree order, by type, identifier, label,
-/// value, on-screen, and enabled/checked/selected state, since selectors and assertions can depend on
-/// those. Geometry, focus, and empty container nodes are ignored: a dismissed keyboard can
-/// leave empty windows behind, and a relaunch never restores focus.
+/// value, and on-screen/focused/enabled/checked/selected state, since selectors and assertions
+/// can depend on those. Geometry and empty container nodes are ignored: a dismissed keyboard
+/// can leave empty windows behind.
 pub(crate) fn screen_signature(hierarchy: &UiHierarchy) -> String {
     let mut hasher = Sha256::new();
     for node in &hierarchy.nodes {
@@ -335,6 +361,7 @@ pub(crate) fn screen_signature(hierarchy: &UiHierarchy) -> String {
         hasher.update([
             u8::from(node.value.is_some()),
             u8::from(node.is_on_screen),
+            u8::from(node.has_focus),
             u8::from(node.enabled),
             u8::from(node.checked),
             u8::from(node.selected),
@@ -711,6 +738,22 @@ mod tests {
     }
 
     #[test]
+    fn keychain_clearing_anywhere_in_a_flow_is_detected() {
+        assert!(!flow_clears_keychain(&parse(
+            "appId: a\n---\n- launchApp:\n    clearState: true\n- tapOn: X\n"
+        )));
+        for yaml in [
+            "appId: a\n---\n- clearKeychain\n",
+            "appId: a\n---\n- tapOn: X\n- launchApp:\n    clearKeychain: true\n",
+            "appId: a\n---\n- runFlow:\n    commands:\n      - clearKeychain\n",
+            "appId: a\n---\n- repeat:\n    times: 2\n    commands:\n      - clearKeychain\n",
+            "appId: a\nonFlowComplete:\n  - clearKeychain\n---\n- tapOn: X\n",
+        ] {
+            assert!(flow_clears_keychain(&parse(yaml)), "should detect: {yaml}");
+        }
+    }
+
+    #[test]
     fn key_changes_with_every_input() {
         let steps = parse("appId: a\n---\n- runFlow: l.yaml\n").steps;
         let other_steps = parse("appId: a\n---\n- runFlow: m.yaml\n").steps;
@@ -798,7 +841,7 @@ mod tests {
     }
 
     #[test]
-    fn screen_signature_ignores_empty_containers_focus_and_geometry() {
+    fn screen_signature_ignores_empty_containers_and_geometry() {
         use crate::driver::{UiNode, UiRect};
         let node = |ty: &str, id: &str, label: &str| UiNode {
             element_type: ty.to_string(),
@@ -820,11 +863,10 @@ mod tests {
         };
         let reference = sig(base.clone());
 
-        // A dismissed keyboard leaves empty windows; focus and frames differ after a relaunch.
+        // A dismissed keyboard leaves empty windows; frames can differ after a relaunch.
         let mut relaunched = base.clone();
         relaunched.push(node("Window", "", ""));
         relaunched.push(node("Other", "", ""));
-        relaunched[3].has_focus = true;
         relaunched[2].frame = UiRect::new(1.0, 2.0, 3.0, 4.0);
         assert_eq!(sig(relaunched), reference);
 
@@ -846,6 +888,9 @@ mod tests {
         let mut typed = base.clone();
         typed[2].value = Some("qa@example.com".to_string());
         assert_ne!(sig(typed), reference);
+        let mut focused = base.clone();
+        focused[3].has_focus = true;
+        assert_ne!(sig(focused), reference);
         let mut scrolled_away = base;
         scrolled_away[3].is_on_screen = false;
         assert_ne!(sig(scrolled_away), reference);
