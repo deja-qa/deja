@@ -51,7 +51,7 @@ The native Rust CLI implements the commands below (`deja --help` lists them), ex
 | `mcp [--store <id>]` | Serve saved walks to a coding agent over MCP on stdio. See [MCP server](#mcp-server). |
 
 Global options are `--config <file>` (default `./deja.config.json`), `--json`, and
-`-h`/`--help`. `--verify` (`run`) and `--accept-assertion-change` (`remember`) need a manifest. `--rerun-failed` (`run`) is described in [Rerun a failed walk](#rerun-a-failed-walk-flaky-and-crash-results). `--store <id>` keeps this run's history in its own store (see
+`-h`/`--help`. `--verify` (`run`) and `--accept-assertion-change` (`remember`) need a manifest. `--rerun-failed` (`run`) is described in [Rerun a failed walk](#rerun-a-failed-walk-flaky-and-crash-results). `--checkpoints` (`run`) is described in [App-state checkpoints](#app-state-checkpoints-ios-opt-in). `--store <id>` keeps this run's history in its own store (see
 [One store per device](#one-store-per-device)). `--flow` is valid only with `remember`. `--junit <file>` (`explore`, `run`,
 `remember`) and `--summary` (those three and `inspect`) are described in
 [JUnit and summary output](#junit-and-summary-output-for-ci-hosts). Goals may contain multiple words; quote them
@@ -385,6 +385,45 @@ Limits of the labels, which stay advisory:
 
 Not yet recorded on a real simulator: see `spikes/003-ios-deja/README.md` for the first-launch crash
 mode that will produce the evidence.
+
+### App-state checkpoints (iOS, opt-in)
+
+`deja run --checkpoints` (or `DEJA_CHECKPOINTS=1`) lets flows that share an expensive start, such as
+signing in, skip replaying it. It is off by default. A flow qualifies when it starts from a clean launch
+and then runs one subflow file, in either shape:
+
+```yaml
+- launchApp:
+    clearState: true
+- runFlow: login.yaml      # the shared prefix
+- tapOn: Checkout          # the rest of the flow
+```
+
+```yaml
+- runFlow: login.yaml      # login.yaml starts with launchApp clearState: true
+- tapOn: Checkout
+```
+
+The first qualifying run replays the prefix, stops the app, saves its data and App Group containers
+with APFS copy-on-write into `$DEJA_HOME/checkpoints`, relaunches the app with the prefix's own
+`launchApp` options (without `clearState`), and keeps the checkpoint only when the relaunched screen
+matches the screen the prefix ended on. Later runs restore it and relaunch instead of replaying the
+prefix, and continue only when the screen matches again.
+
+Checkpoints change speed, never outcomes:
+
+- The key covers the engine version, platform, app id, build fingerprint, simulator and runtime, the
+  prefix steps, every file the prefix subflow references, and the run's environment. Any change
+  replays cold. Environment values are hashed, never stored.
+- A screen mismatch after restoring, or any failure in a run that used a checkpoint, discards the
+  checkpoint and replays the whole flow cold; that replay decides the result.
+- A prefix whose relaunch lands on a different screen (for example a session kept in the keychain,
+  which is not saved) is remembered as not checkpointable and always replays cold.
+- `--verify` and `deja remember` always replay cold.
+
+Not covered yet: Android and Web, `deja mcp`, flows with `onFlowStart`, and a `runFlow` with `when`
+or `optional`. Human output prints one `Checkpoint ...` line on stderr. Reports and `deja-summary`
+are unchanged.
 
 ### JUnit and summary output for CI hosts
 

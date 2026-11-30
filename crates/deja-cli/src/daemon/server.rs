@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use deja_flow::PlatformDriver;
+use deja_flow::{DriverError, PlatformDriver};
 use deja_store::now_iso8601;
 use thiserror::Error;
 use tokio::net::{UnixListener, UnixStream};
@@ -612,6 +612,17 @@ async fn cleanup_connection_state(
     }
 }
 
+fn absolute_checkpoint_path(path: &str) -> Result<std::path::PathBuf, DriverError> {
+    let p = std::path::PathBuf::from(path);
+    if p.is_absolute() {
+        Ok(p)
+    } else {
+        Err(DriverError::InvalidArgument(format!(
+            "checkpoint path must be absolute: {path}"
+        )))
+    }
+}
+
 async fn dispatch_driver_op(
     driver: Arc<dyn PlatformDriver>,
     op: DriverOp,
@@ -642,6 +653,24 @@ async fn dispatch_driver_op(
             .clear_keychain(&cancel)
             .await
             .map(|()| WireDriverValue::Unit),
+        DriverOp::CheckpointScope => driver
+            .checkpoint_scope(&cancel)
+            .await
+            .map(WireDriverValue::CheckpointScope),
+        DriverOp::SnapshotAppState { app_id, path } => match absolute_checkpoint_path(&path) {
+            Ok(dest) => driver
+                .snapshot_app_state(&app_id, &dest, &cancel)
+                .await
+                .map(|()| WireDriverValue::Unit),
+            Err(err) => Err(err),
+        },
+        DriverOp::RestoreAppState { app_id, path } => match absolute_checkpoint_path(&path) {
+            Ok(src) => driver
+                .restore_app_state(&app_id, &src, &cancel)
+                .await
+                .map(|()| WireDriverValue::Unit),
+            Err(err) => Err(err),
+        },
         DriverOp::OpenLink { app_id, url, opts } => driver
             .open_link(app_id.as_deref(), &url, &opts, &cancel)
             .await

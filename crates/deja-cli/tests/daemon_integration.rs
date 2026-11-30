@@ -280,6 +280,39 @@ impl PlatformDriver for DaemonMockDriver {
         })
     }
 
+    fn checkpoint_scope<'a>(
+        &'a self,
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, Option<String>> {
+        Box::pin(async move { Ok(Some("mock:scope".to_string())) })
+    }
+
+    fn snapshot_app_state<'a>(
+        &'a self,
+        app_id: &'a str,
+        dest: &'a Path,
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        let op = format!("snapshot_app_state:{app_id}:{}", dest.display());
+        Box::pin(async move {
+            self.record(op);
+            Ok(())
+        })
+    }
+
+    fn restore_app_state<'a>(
+        &'a self,
+        app_id: &'a str,
+        src: &'a Path,
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        let op = format!("restore_app_state:{app_id}:{}", src.display());
+        Box::pin(async move {
+            self.record(op);
+            Ok(())
+        })
+    }
+
     fn clear_keychain<'a>(&'a self, _cancel: &'a CancellationToken) -> DriverFuture<'a, ()> {
         Box::pin(async move {
             self.record("clear_keychain");
@@ -1823,6 +1856,39 @@ async fn dropped_hierarchy_future_sends_cancel_rpc_without_corrupting_framing_an
     driver.kill_app(&ctx.app_id, &cancel).await.unwrap();
     driver.clear_state(&ctx.app_id, &cancel).await.unwrap();
     driver.clear_keychain(&cancel).await.unwrap();
+    assert_eq!(
+        driver.checkpoint_scope(&cancel).await.unwrap().as_deref(),
+        Some("mock:scope")
+    );
+    driver
+        .snapshot_app_state(&ctx.app_id, Path::new("/abs/ckpt"), &cancel)
+        .await
+        .unwrap();
+    driver
+        .restore_app_state(&ctx.app_id, Path::new("/abs/ckpt"), &cancel)
+        .await
+        .unwrap();
+    assert!(matches!(
+        driver
+            .snapshot_app_state(&ctx.app_id, Path::new("rel/ckpt"), &cancel)
+            .await,
+        Err(DriverError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        driver
+            .restore_app_state(&ctx.app_id, Path::new("rel/ckpt"), &cancel)
+            .await,
+        Err(DriverError::InvalidArgument(_))
+    ));
+    {
+        let ops = mock_ref.recorded_ops.lock().unwrap();
+        assert!(ops.contains(&format!("snapshot_app_state:{}:/abs/ckpt", ctx.app_id)));
+        assert!(ops.contains(&format!("restore_app_state:{}:/abs/ckpt", ctx.app_id)));
+        assert!(
+            !ops.iter().any(|o| o.contains("rel/ckpt")),
+            "relative paths must be rejected before reaching the daemon driver"
+        );
+    }
     driver
         .open_link(
             Some(&ctx.app_id),

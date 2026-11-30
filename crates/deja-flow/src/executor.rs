@@ -22,6 +22,12 @@ use tracing::{debug, warn};
 
 use crate::backoff::{PollSchedule, SettleTracker};
 use crate::capabilities::{DriverCapability, VisibleContext};
+use crate::checkpoint::{
+    ActiveCheckpoint, ActivePhase, AttemptAbort, AttemptInfo, AttemptMode, CheckpointReport,
+    CheckpointSettings, CheckpointStatus, CheckpointStore, KeyInputs, Lookup, STATE_DIR,
+    checkpoint_key, match_prefix, ready_manifest, relaunch_steps, screen_signature,
+    snapshot_subflow_files,
+};
 use crate::classifier::{
     ClassificationInput, FailedStepContext, FailureClassifier, StepFailureKind,
 };
@@ -239,6 +245,11 @@ fn push_char_bounded(out: &mut String, ch: char) -> Result<(), FlowExecutionErro
     Ok(())
 }
 
+/// Hierarchy polls used to read the settled screen a prefix ends on.
+const CHECKPOINT_SETTLE_POLLS: usize = 12;
+/// Delay between checkpoint hierarchy polls.
+const CHECKPOINT_POLL_INTERVAL: Duration = Duration::from_millis(300);
+
 /// Configuration for [`FlowExecutor`].
 #[derive(Debug, Clone)]
 pub struct FlowExecutionConfig {
@@ -281,6 +292,9 @@ pub struct FlowExecutionConfig {
     /// on passing flows (reusing a fresh cached hierarchy observation or issuing one fresh
     /// `driver.hierarchy` call if none is fresh yet).
     pub capture_final_visible_context: bool,
+    /// Opt-in verified app-state checkpoints for shared clean-launch prefixes. `None` (the
+    /// default) always replays every step.
+    pub checkpoints: Option<CheckpointSettings>,
 }
 
 impl FlowExecutionConfig {
@@ -306,6 +320,7 @@ impl FlowExecutionConfig {
             raw_artifact_path: None,
             closure_snapshot: None,
             capture_final_visible_context: false,
+            checkpoints: None,
         }
     }
 
@@ -349,6 +364,9 @@ pub struct FlowExecutionOutcome {
     /// [`FlowExecutionConfig::capture_final_visible_context`] is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_visible_context: Option<VisibleContext>,
+    /// How the run used app-state checkpoints; `None` when checkpoints are disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<CheckpointReport>,
 }
 
 /// Platform-neutral `maestro/v1` YAML flow executor.
@@ -386,6 +404,9 @@ struct RuntimeState {
     created_strict_screenshot_dir: bool,
     hook_errors: Vec<String>,
     run_started_epoch_ms: u64,
+    checkpoint_mode: AttemptMode,
+    checkpoint: Option<ActiveCheckpoint>,
+    checkpoint_info: AttemptInfo,
 }
 
 impl FlowExecutor {
@@ -595,6 +616,118 @@ impl FlowExecutor {
         parent_cancel: &CancellationToken,
         started: Instant,
     ) -> FlowExecutionOutcome {
+        let Some(settings) = self.config.checkpoints.as_ref() else {
+            let mut info = AttemptInfo::default();
+            return self
+                .run_root_flow_once(
+                    driver,
+                    canonical_workspace,
+                    flow_dir,
+                    root_file,
+                    &parsed,
+                    parent_cancel,
+                    started,
+                    AttemptMode::Off,
+                    &mut info,
+                )
+                .await;
+        };
+
+        // Each fallback strictly lowers the mode (Auto -> CreateOnly -> Off), so at most three
+        // attempts run. Fallback attempts replay the whole flow from its clean launch.
+        let mut mode = AttemptMode::Auto;
+        let mut fallback_reason: Option<String> = None;
+        // Key whose checkpoint was in use when an attempt failed. It is invalidated only when
+        // the cold rerun passes, so a genuinely failing flow keeps the checkpoint its sibling
+        // flows share.
+        let mut suspect_key: Option<String> = None;
+        loop {
+            let mut info = AttemptInfo::default();
+            let mut outcome = self
+                .run_root_flow_once(
+                    driver,
+                    canonical_workspace.clone(),
+                    flow_dir.clone(),
+                    root_file.clone(),
+                    &parsed,
+                    parent_cancel,
+                    started,
+                    mode,
+                    &mut info,
+                )
+                .await;
+            let invalidate = |key: &Option<String>| {
+                if let (Some(key), Ok(store)) = (key, CheckpointStore::open(&settings.dir)) {
+                    store.invalidate(key);
+                }
+            };
+            let next_mode = match (&info.abort, mode) {
+                (Some(AttemptAbort::VerifyMismatch), AttemptMode::Auto) => {
+                    invalidate(&info.key);
+                    fallback_reason =
+                        Some("the restored app did not land on the recorded screen".to_string());
+                    Some(AttemptMode::CreateOnly)
+                }
+                (Some(AttemptAbort::VerifyMismatch), _) => {
+                    invalidate(&info.key);
+                    Some(AttemptMode::Off)
+                }
+                (Some(AttemptAbort::CreateFailed(reason)), _) => {
+                    fallback_reason = Some(reason.clone());
+                    Some(AttemptMode::Off)
+                }
+                (None, AttemptMode::Off) => {
+                    if outcome.passed && suspect_key.is_some() {
+                        invalidate(&suspect_key);
+                    }
+                    None
+                }
+                (None, _)
+                    if !outcome.passed
+                        && !parent_cancel.is_cancelled()
+                        && info.used_checkpoint() =>
+                {
+                    suspect_key = info.key.clone();
+                    fallback_reason = Some(
+                        "the run failed after using a checkpoint, so it was replayed cold"
+                            .to_string(),
+                    );
+                    Some(AttemptMode::Off)
+                }
+                (None, _) => None,
+            };
+            if let Some(next) = next_mode
+                && !parent_cancel.is_cancelled()
+            {
+                // Screenshots from the discarded attempt would collide with the rerun's.
+                for shot in &outcome.screenshots {
+                    let _ = fs::remove_file(shot);
+                }
+                mode = next;
+                continue;
+            }
+            let status = info.status.unwrap_or(CheckpointStatus::Replayed);
+            outcome.checkpoint = Some(CheckpointReport {
+                status,
+                reason: info.reason.or(fallback_reason),
+            });
+            return outcome;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_root_flow_once<D: PlatformDriver + ?Sized>(
+        &self,
+        driver: &D,
+        canonical_workspace: PathBuf,
+        flow_dir: PathBuf,
+        root_file: Option<PathBuf>,
+        parsed: &ParsedFlow,
+        parent_cancel: &CancellationToken,
+        started: Instant,
+        mode: AttemptMode,
+        info_out: &mut AttemptInfo,
+    ) -> FlowExecutionOutcome {
         let child_cancel = parent_cancel.child_token();
         let timed_out = Arc::new(AtomicBool::new(false));
         let _timeout_guard = if let Some(limit) = self.config.flow_timeout {
@@ -612,6 +745,9 @@ impl FlowExecutor {
             TimeoutGuard { handle: None }
         };
 
+        // Budgets inside one attempt (final context, crash probe) use the attempt's own start,
+        // since each checkpoint fallback attempt gets a fresh flow timeout.
+        let attempt_started = Instant::now();
         let run_started_epoch_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -632,6 +768,9 @@ impl FlowExecutor {
             created_strict_screenshot_dir: false,
             hook_errors: Vec::new(),
             run_started_epoch_ms,
+            checkpoint_mode: mode,
+            checkpoint: None,
+            checkpoint_info: AttemptInfo::default(),
         };
 
         let exec_started = Instant::now();
@@ -639,7 +778,7 @@ impl FlowExecutor {
             Ok(()) => {
                 self.execute_parsed_flow(
                     driver,
-                    &parsed,
+                    parsed,
                     &flow_dir,
                     false,
                     &mut state,
@@ -654,6 +793,19 @@ impl FlowExecutor {
                 err,
             )),
         };
+        *info_out = std::mem::take(&mut state.checkpoint_info);
+        if info_out.abort.is_some() && !parent_cancel.is_cancelled() {
+            // The caller discards this attempt and replays cold; skip crash probes and context.
+            let mut outcome = self.early_error_outcome(
+                started,
+                "checkpoint",
+                "Checkpoint fallback",
+                StepFailureKind::Cancelled,
+                "checkpoint attempt aborted; replaying cold".to_string(),
+            );
+            outcome.screenshots = std::mem::take(&mut state.screenshots);
+            return outcome;
+        }
         let flow_exec_ms = exec_started.elapsed().as_millis() as u64;
         let total_ms = started.elapsed().as_millis() as u64;
         state.timing.flow_exec_ms = flow_exec_ms;
@@ -674,7 +826,7 @@ impl FlowExecutor {
                             let remaining = self
                                 .config
                                 .flow_timeout
-                                .map(|limit| limit.saturating_sub(started.elapsed()));
+                                .map(|limit| limit.saturating_sub(attempt_started.elapsed()));
                             match remaining {
                                 Some(rem) if rem.is_zero() => None,
                                 Some(rem) => tokio::select! {
@@ -732,6 +884,7 @@ impl FlowExecutor {
                     hook_errors: state.hook_errors,
                     screenshots: state.screenshots,
                     crash_probe_completed: false,
+                    checkpoint: None,
                     final_visible_context,
                 }
             }
@@ -764,6 +917,7 @@ impl FlowExecutor {
                     hook_errors: state.hook_errors,
                     screenshots: state.screenshots,
                     crash_probe_completed: false,
+                    checkpoint: None,
                     final_visible_context: None,
                 }
             }
@@ -784,7 +938,7 @@ impl FlowExecutor {
                 let crash_budget = self
                     .config
                     .flow_timeout
-                    .map(|limit| limit.saturating_sub(started.elapsed()));
+                    .map(|limit| limit.saturating_sub(attempt_started.elapsed()));
                 let can_probe_crash = !did_time_out
                     && !child_cancel.is_cancelled()
                     && crash_budget.is_none_or(|rem| !rem.is_zero())
@@ -862,6 +1016,7 @@ impl FlowExecutor {
                     hook_errors: state.hook_errors,
                     screenshots: state.screenshots,
                     crash_probe_completed,
+                    checkpoint: None,
                     final_visible_context: None,
                 }
             }
@@ -912,6 +1067,7 @@ impl FlowExecutor {
             hook_errors: Vec::new(),
             screenshots: Vec::new(),
             crash_probe_completed: false,
+            checkpoint: None,
             final_visible_context: None,
         }
     }
@@ -1005,14 +1161,33 @@ impl FlowExecutor {
                 state.app_id = Some(target);
             }
 
+            // Root-only: decide checkpoint use before any step runs. On a hit this returns the
+            // relaunch steps followed by the steps after the prefix.
+            let checkpoint_steps = if !is_child_flow
+                && state.checkpoint_mode != AttemptMode::Off
+                && self.config.checkpoints.is_some()
+            {
+                self.prepare_checkpoint(driver, flow, flow_dir, state, cancel)
+                    .await
+            } else {
+                None
+            };
+            let main_steps: &[FlowStep] = checkpoint_steps.as_deref().unwrap_or(&flow.steps);
+
             // 1. onFlowStart -> 2. main steps.
             let mut primary_result = self
                 .execute_steps(driver, &flow.header.on_flow_start, flow_dir, state, cancel)
                 .await;
             if primary_result.is_ok() {
-                primary_result = self
-                    .execute_steps(driver, &flow.steps, flow_dir, state, cancel)
-                    .await;
+                primary_result = if !is_child_flow && state.checkpoint.is_some() {
+                    self.execute_root_steps_with_checkpoint(
+                        driver, main_steps, flow_dir, state, cancel,
+                    )
+                    .await
+                } else {
+                    self.execute_steps(driver, main_steps, flow_dir, state, cancel)
+                        .await
+                };
             }
 
             // Capture the primary failing app target BEFORE running `onFlowComplete` hooks so
@@ -1024,7 +1199,11 @@ impl FlowExecutor {
             }
 
             // 3. onFlowComplete acts like `finally` on non-cancelled runs, preserving primary error.
-            if !cancel.is_cancelled() && !flow.header.on_flow_complete.is_empty() {
+            // An aborted checkpoint attempt is discarded and replayed, so its hooks must not run.
+            if !cancel.is_cancelled()
+                && state.checkpoint_info.abort.is_none()
+                && !flow.header.on_flow_complete.is_empty()
+            {
                 let complete_result = self
                     .execute_steps(
                         driver,
@@ -1062,6 +1241,546 @@ impl FlowExecutor {
 
             primary_result
         })
+    }
+
+    /// Loads a root `runFlow` file for checkpoint planning from the closure snapshot or disk,
+    /// returning the parsed flow, its workspace-relative `/` key, and its lexical path.
+    fn load_checkpoint_subflow(
+        &self,
+        raw_rel: &str,
+        flow_dir: &Path,
+        state: &RuntimeState,
+    ) -> Result<(ParsedFlow, String, PathBuf), String> {
+        validate_relative_path_syntax(raw_rel, "subflow").map_err(|err| err.to_string())?;
+        let lexical = lexical_normalize(&flow_dir.join(raw_rel));
+        if lexical == state.canonical_workspace || !lexical.starts_with(&state.canonical_workspace)
+        {
+            return Err("the subflow escapes the workspace".to_string());
+        }
+        let rel_key = lexical
+            .strip_prefix(&state.canonical_workspace)
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+            .map_err(|_| "the subflow escapes the workspace".to_string())?;
+        let text = if let Some(ref snapshot) = self.config.closure_snapshot {
+            let bytes = snapshot
+                .get(&rel_key)
+                .ok_or_else(|| "the subflow is missing from the closure snapshot".to_string())?;
+            String::from_utf8_lossy(bytes).into_owned()
+        } else {
+            let confined = confine_relative_read_path(
+                &state.canonical_workspace,
+                flow_dir,
+                raw_rel,
+                MAX_FILE_BYTES,
+                "subflow",
+            )
+            .map_err(|err| err.to_string())?;
+            fs::read_to_string(&confined.canonical).map_err(|err| err.to_string())?
+        };
+        let parsed = parse_flow(&text).map_err(|err| err.to_string())?;
+        Ok((parsed, rel_key, lexical))
+    }
+
+    /// Plans checkpoint use for the root flow. Returns replacement root steps on a restored hit;
+    /// otherwise `None`, possibly scheduling checkpoint creation after the prefix.
+    async fn prepare_checkpoint<D: PlatformDriver + ?Sized>(
+        &self,
+        driver: &D,
+        flow: &ParsedFlow,
+        flow_dir: &Path,
+        state: &mut RuntimeState,
+        cancel: &CancellationToken,
+    ) -> Option<Vec<FlowStep>> {
+        let settings = self.config.checkpoints.as_ref()?;
+        let ineligible = |state: &mut RuntimeState, reason: String| {
+            debug!(reason = %reason, "flow does not qualify for a checkpoint");
+            state
+                .checkpoint_info
+                .set(CheckpointStatus::Ineligible, Some(reason));
+        };
+
+        // The prefix subflow is the first plain `runFlow` file among the first two root steps.
+        let subflow_path = flow.steps.iter().take(2).find_map(|step| match step {
+            FlowStep::RunFlow(RunFlowStep {
+                target: RunFlowTarget::File(path),
+                ..
+            }) => Some(path.as_str()),
+            _ => None,
+        });
+        let loaded = match subflow_path.map(|p| self.load_checkpoint_subflow(p, flow_dir, state)) {
+            Some(Ok(loaded)) => Some(loaded),
+            Some(Err(reason)) => {
+                ineligible(
+                    state,
+                    format!("the prefix subflow cannot be read: {reason}"),
+                );
+                return None;
+            }
+            None => None,
+        };
+        let shape = match match_prefix(flow, loaded.as_ref().map(|(f, _, _)| f)) {
+            Ok(shape) => shape,
+            Err(reason) => {
+                ineligible(state, reason.to_string());
+                return None;
+            }
+        };
+        let Some((subflow, rel_key, lexical)) = loaded.as_ref() else {
+            ineligible(state, "the prefix subflow cannot be read".to_string());
+            return None;
+        };
+        if subflow_path != Some(shape.file) {
+            ineligible(state, "the prefix subflow is ambiguous".to_string());
+            return None;
+        }
+
+        let scope = match driver.checkpoint_scope(cancel).await {
+            Ok(Some(scope)) => scope,
+            Ok(None) => {
+                state.checkpoint_info.set(
+                    CheckpointStatus::Unsupported,
+                    Some(format!(
+                        "the {} driver cannot snapshot app state",
+                        driver.platform()
+                    )),
+                );
+                return None;
+            }
+            Err(err) => {
+                state.checkpoint_info.set(
+                    CheckpointStatus::Unsupported,
+                    Some(self.scrub(&format!("cannot identify the device: {err}"))),
+                );
+                return None;
+            }
+        };
+
+        let files = if let Some(ref snapshot) = self.config.closure_snapshot {
+            snapshot_subflow_files(snapshot, rel_key)
+        } else {
+            deja_core::collect_flow_closure(&state.canonical_workspace, lexical)
+                .map(|closure| {
+                    closure
+                        .files
+                        .into_iter()
+                        .map(|file| (file.source, file.sha256))
+                        .collect()
+                })
+                .map_err(|err| err.to_string())
+        };
+        let files = match files {
+            Ok(files) => files,
+            Err(reason) => {
+                ineligible(
+                    state,
+                    self.scrub(&format!("the prefix files cannot be hashed: {reason}")),
+                );
+                return None;
+            }
+        };
+
+        // Resolve the launch target in the scope the clean launch runs in during a cold replay.
+        let app_id = {
+            let mut pushed = 0usize;
+            let mut frames: Vec<&BTreeMap<String, String>> = Vec::new();
+            if shape.launch_in_subflow {
+                frames.push(&shape.run_flow.env);
+                frames.push(&subflow.header.env);
+            }
+            let mut resolved: Option<String> = None;
+            let mut failed = false;
+            for frame in frames {
+                let mut interp = BTreeMap::new();
+                for (k, v) in frame {
+                    match state.env.interpolate(v) {
+                        Ok(value) => {
+                            interp.insert(k.clone(), value);
+                        }
+                        Err(_) => failed = true,
+                    }
+                }
+                state.env.push(interp);
+                pushed += 1;
+            }
+            if !failed {
+                let raw = shape.launch.app_id.clone().or_else(|| {
+                    shape
+                        .launch_in_subflow
+                        .then(|| subflow.header.app_id.clone())
+                        .flatten()
+                });
+                resolved = match raw {
+                    Some(raw) => state.env.interpolate(&raw).ok(),
+                    None => state.app_id.clone(),
+                };
+            }
+            for _ in 0..pushed {
+                state.env.pop();
+            }
+            resolved.filter(|id| !id.is_empty())
+        };
+        let Some(app_id) = app_id else {
+            ineligible(
+                state,
+                "the clean launch has no resolvable app id".to_string(),
+            );
+            return None;
+        };
+
+        let env = state.env.merged();
+        let key = match checkpoint_key(&KeyInputs {
+            salt: &settings.salt,
+            scope: &scope,
+            app_id: &app_id,
+            prefix_steps: &flow.steps[..shape.prefix_len],
+            files: &files,
+            env: &env,
+        }) {
+            Ok(key) => key,
+            Err(reason) => {
+                ineligible(state, reason);
+                return None;
+            }
+        };
+        state.checkpoint_info.key = Some(key.clone());
+
+        let store = match CheckpointStore::open(&settings.dir) {
+            Ok(store) => store,
+            Err(reason) => {
+                state
+                    .checkpoint_info
+                    .set(CheckpointStatus::Replayed, Some(self.scrub(&reason)));
+                return None;
+            }
+        };
+        let relaunch = relaunch_steps(&shape, Some(subflow));
+        match (state.checkpoint_mode, store.lookup(&key)) {
+            (_, Lookup::Unverifiable) => {
+                state.checkpoint_info.set(
+                    CheckpointStatus::Replayed,
+                    Some("this prefix was marked as not checkpointable".to_string()),
+                );
+                None
+            }
+            (
+                AttemptMode::Auto,
+                Lookup::Ready {
+                    screen_hash,
+                    state_dir,
+                },
+            ) => {
+                match driver.restore_app_state(&app_id, &state_dir, cancel).await {
+                    Ok(()) => {
+                        // From here the app runs on restored state, so any failure reruns cold.
+                        state.checkpoint_info.relaunched = true;
+                        state.last_hierarchy = None;
+                        state.last_hierarchy_is_fresh = false;
+                        state.checkpoint = Some(ActiveCheckpoint {
+                            key,
+                            app_id,
+                            after_root_step: relaunch.len() - 1,
+                            phase: ActivePhase::Verify {
+                                expected: screen_hash,
+                            },
+                        });
+                        let mut steps = relaunch;
+                        steps.extend_from_slice(&flow.steps[shape.prefix_len..]);
+                        Some(steps)
+                    }
+                    Err(err) => {
+                        // The cold replay starts with its own clean launch, so a partial restore
+                        // cannot leak into it.
+                        store.invalidate(&key);
+                        state.checkpoint_info.set(
+                            CheckpointStatus::Replayed,
+                            Some(self.scrub(&format!("restoring the checkpoint failed: {err}"))),
+                        );
+                        None
+                    }
+                }
+            }
+            (AttemptMode::Off, _) => None,
+            (_, Lookup::Missing | Lookup::Ready { .. }) => {
+                state.checkpoint = Some(ActiveCheckpoint {
+                    key,
+                    app_id,
+                    after_root_step: shape.prefix_len - 1,
+                    phase: ActivePhase::Create {
+                        relaunch_steps: relaunch,
+                    },
+                });
+                None
+            }
+        }
+    }
+
+    /// Root step loop that runs the scheduled checkpoint hook right after its root step.
+    async fn execute_root_steps_with_checkpoint<D: PlatformDriver + ?Sized>(
+        &self,
+        driver: &D,
+        steps: &[FlowStep],
+        flow_dir: &Path,
+        state: &mut RuntimeState,
+        cancel: &CancellationToken,
+    ) -> StepResult {
+        for (index, step) in steps.iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(Box::new(FailedStepContext {
+                    step_index: state.step_counter,
+                    command: step.command_name().to_string(),
+                    label: step.display_label(),
+                    kind: StepFailureKind::Cancelled,
+                    message: "flow execution cancelled".to_string(),
+                    failed_app_id: None,
+                    visible_context: None,
+                    crash_signal: None,
+                }));
+            }
+            self.execute_step(driver, step, flow_dir, state, cancel)
+                .await?;
+            if state
+                .checkpoint
+                .as_ref()
+                .is_some_and(|active| active.after_root_step == index)
+                && let Some(active) = state.checkpoint.take()
+            {
+                self.run_checkpoint_hook(driver, active, flow_dir, state, cancel)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn checkpoint_abort(
+        &self,
+        state: &mut RuntimeState,
+        abort: AttemptAbort,
+    ) -> Box<FailedStepContext> {
+        state.checkpoint_info.abort = Some(abort);
+        Box::new(FailedStepContext {
+            step_index: state.step_counter,
+            command: "checkpoint".to_string(),
+            label: "Checkpoint fallback".to_string(),
+            kind: StepFailureKind::Cancelled,
+            message: "checkpoint attempt aborted; replaying cold".to_string(),
+            failed_app_id: None,
+            visible_context: None,
+            crash_signal: None,
+        })
+    }
+
+    fn checkpoint_cancelled(&self, state: &RuntimeState) -> Box<FailedStepContext> {
+        Box::new(FailedStepContext {
+            step_index: state.step_counter,
+            command: "checkpoint".to_string(),
+            label: "Checkpoint".to_string(),
+            kind: StepFailureKind::Cancelled,
+            message: "flow execution cancelled".to_string(),
+            failed_app_id: None,
+            visible_context: None,
+            crash_signal: None,
+        })
+    }
+
+    /// Verifies a restored checkpoint, or snapshots and verifies a new one after the prefix.
+    async fn run_checkpoint_hook<D: PlatformDriver + ?Sized>(
+        &self,
+        driver: &D,
+        active: ActiveCheckpoint,
+        flow_dir: &Path,
+        state: &mut RuntimeState,
+        cancel: &CancellationToken,
+    ) -> StepResult {
+        let Some(settings) = self.config.checkpoints.as_ref() else {
+            return Ok(());
+        };
+        match active.phase {
+            ActivePhase::Verify { expected } => {
+                let matched = self
+                    .wait_for_screen_signature(driver, &active.app_id, &expected, cancel)
+                    .await;
+                if cancel.is_cancelled() {
+                    return Err(self.checkpoint_cancelled(state));
+                }
+                if matched {
+                    state.checkpoint_info.set(CheckpointStatus::Hit, None);
+                    Ok(())
+                } else {
+                    Err(self.checkpoint_abort(state, AttemptAbort::VerifyMismatch))
+                }
+            }
+            ActivePhase::Create { relaunch_steps } => {
+                let store = match CheckpointStore::open(&settings.dir) {
+                    Ok(store) => store,
+                    Err(reason) => {
+                        state
+                            .checkpoint_info
+                            .set(CheckpointStatus::Replayed, Some(self.scrub(&reason)));
+                        return Ok(());
+                    }
+                };
+                let before = self
+                    .settled_screen_signature(driver, &active.app_id, cancel)
+                    .await;
+                if cancel.is_cancelled() {
+                    return Err(self.checkpoint_cancelled(state));
+                }
+                let Some(before) = before else {
+                    // Nothing was touched yet, so the run continues exactly like a cold replay.
+                    // Not remembered: a busy screen or a hierarchy error may be transient.
+                    state.checkpoint_info.set(
+                        CheckpointStatus::Replayed,
+                        Some("the screen after the prefix never settled".to_string()),
+                    );
+                    return Ok(());
+                };
+                let staging = match store.staging(&active.key) {
+                    Ok(staging) => staging,
+                    Err(reason) => {
+                        state
+                            .checkpoint_info
+                            .set(CheckpointStatus::Replayed, Some(self.scrub(&reason)));
+                        return Ok(());
+                    }
+                };
+                let snapshot = driver
+                    .snapshot_app_state(&active.app_id, &staging.join(STATE_DIR), cancel)
+                    .await;
+                if let Err(err) = snapshot {
+                    CheckpointStore::discard(&staging);
+                    if cancel.is_cancelled() {
+                        return Err(self.checkpoint_cancelled(state));
+                    }
+                    // Not remembered: a failed copy may be transient. The app was stopped, so
+                    // the attempt is replayed cold.
+                    let reason = self.scrub(&format!("snapshotting app state failed: {err}"));
+                    return Err(self.checkpoint_abort(state, AttemptAbort::CreateFailed(reason)));
+                }
+                state.last_hierarchy = None;
+                state.last_hierarchy_is_fresh = false;
+                if let Err(err) = self
+                    .execute_steps(driver, &relaunch_steps, flow_dir, state, cancel)
+                    .await
+                {
+                    CheckpointStore::discard(&staging);
+                    if cancel.is_cancelled() {
+                        return Err(err);
+                    }
+                    let reason = self.scrub(&format!(
+                        "relaunching after the snapshot failed: {}",
+                        err.message
+                    ));
+                    return Err(self.checkpoint_abort(state, AttemptAbort::CreateFailed(reason)));
+                }
+                state.checkpoint_info.relaunched = true;
+                let matched = self
+                    .wait_for_screen_signature(driver, &active.app_id, &before, cancel)
+                    .await;
+                if cancel.is_cancelled() {
+                    CheckpointStore::discard(&staging);
+                    return Err(self.checkpoint_cancelled(state));
+                }
+                match matched {
+                    true => {
+                        match store.commit(
+                            &active.key,
+                            &staging,
+                            &ready_manifest(&active.app_id, &before),
+                        ) {
+                            Ok(()) => state.checkpoint_info.set(CheckpointStatus::Created, None),
+                            Err(reason) => state
+                                .checkpoint_info
+                                .set(CheckpointStatus::Replayed, Some(self.scrub(&reason))),
+                        }
+                        Ok(())
+                    }
+                    false => {
+                        CheckpointStore::discard(&staging);
+                        let reason = "relaunching with the saved state lands on a different screen";
+                        store.mark_unverifiable(&active.key, &active.app_id, reason);
+                        Err(self.checkpoint_abort(
+                            state,
+                            AttemptAbort::CreateFailed(reason.to_string()),
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reads the screen signature until two consecutive reads agree, tolerating hierarchy
+    /// errors. Returns `None` when the screen never settles within the bounded poll budget.
+    async fn settled_screen_signature<D: PlatformDriver + ?Sized>(
+        &self,
+        driver: &D,
+        app_id: &str,
+        cancel: &CancellationToken,
+    ) -> Option<String> {
+        let mut previous: Option<String> = None;
+        for attempt in 0..CHECKPOINT_SETTLE_POLLS {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            match driver
+                .hierarchy(app_id, self.config.include_system_ui, None, cancel)
+                .await
+            {
+                Ok(hierarchy) => {
+                    let signature = screen_signature(&hierarchy);
+                    if previous.as_deref() == Some(signature.as_str()) {
+                        return Some(signature);
+                    }
+                    previous = Some(signature);
+                }
+                Err(_) => previous = None,
+            }
+            if attempt + 1 < CHECKPOINT_SETTLE_POLLS {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return None,
+                    _ = tokio::time::sleep(CHECKPOINT_POLL_INTERVAL) => {}
+                }
+            }
+        }
+        None
+    }
+
+    /// Polls until the screen signature equals `expected`, tolerating hierarchy errors and
+    /// intermediate screens such as a splash or loading state after a relaunch. Returns
+    /// `false` when it never matches within [`CheckpointSettings::verify_wait`].
+    async fn wait_for_screen_signature<D: PlatformDriver + ?Sized>(
+        &self,
+        driver: &D,
+        app_id: &str,
+        expected: &str,
+        cancel: &CancellationToken,
+    ) -> bool {
+        let wait = self
+            .config
+            .checkpoints
+            .as_ref()
+            .map_or(CheckpointSettings::DEFAULT_VERIFY_WAIT, |s| s.verify_wait);
+        let deadline = Instant::now() + wait;
+        loop {
+            if cancel.is_cancelled() {
+                return false;
+            }
+            if let Ok(hierarchy) = driver
+                .hierarchy(app_id, self.config.include_system_ui, None, cancel)
+                .await
+                && screen_signature(&hierarchy) == expected
+            {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return false,
+                _ = tokio::time::sleep(CHECKPOINT_POLL_INTERVAL) => {}
+            }
+        }
     }
 
     fn execute_steps<'a, D: PlatformDriver + ?Sized>(

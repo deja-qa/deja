@@ -2,7 +2,7 @@
 //! [`DaemonDriverFactory`], and background daemon auto-starter.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -598,6 +598,18 @@ impl DaemonDriver {
         self.warm_hit
     }
 
+    fn absolute_path_arg(op: &str, path: &Path) -> Result<String, DriverError> {
+        if !path.is_absolute() {
+            return Err(DriverError::InvalidArgument(format!(
+                "{op} requires an absolute path, got {}",
+                path.display()
+            )));
+        }
+        path.to_str()
+            .map(str::to_string)
+            .ok_or_else(|| DriverError::InvalidArgument(format!("{op} path is not valid UTF-8")))
+    }
+
     fn expect_unit(op: &str, val: WireDriverValue) -> Result<(), DriverError> {
         match val {
             WireDriverValue::Unit => Ok(()),
@@ -943,6 +955,64 @@ impl PlatformDriver for DaemonDriver {
                     transient: false,
                 }),
             }
+        })
+    }
+
+    fn checkpoint_scope<'a>(
+        &'a self,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, Option<String>> {
+        Box::pin(async move {
+            match self
+                .client
+                .call_rpc(DriverOp::CheckpointScope, cancel)
+                .await?
+            {
+                WireDriverValue::CheckpointScope(scope) => Ok(scope),
+                other => Err(DriverError::Transport {
+                    operation: "checkpoint_scope".to_string(),
+                    detail: format!(
+                        "unexpected daemon RPC payload for checkpoint_scope: {other:?}"
+                    ),
+                    transient: false,
+                }),
+            }
+        })
+    }
+
+    fn snapshot_app_state<'a>(
+        &'a self,
+        app_id: &'a str,
+        dest: &'a Path,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        let app_id = app_id.to_string();
+        let path = Self::absolute_path_arg("snapshot_app_state", dest);
+        Box::pin(async move {
+            let path = path?;
+            let val = self
+                .client
+                .call_rpc(DriverOp::SnapshotAppState { app_id, path }, cancel)
+                .await?;
+            Self::expect_unit("snapshot_app_state", val)
+        })
+    }
+
+    fn restore_app_state<'a>(
+        &'a self,
+        app_id: &'a str,
+        src: &'a Path,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        let app_id = app_id.to_string();
+        let path = Self::absolute_path_arg("restore_app_state", src);
+        Box::pin(async move {
+            let path = path?;
+            let val = self
+                .client
+                .call_rpc(DriverOp::RestoreAppState { app_id, path }, cancel)
+                .await?;
+            Self::expect_unit("restore_app_state", val)
         })
     }
 

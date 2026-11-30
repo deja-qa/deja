@@ -37,7 +37,8 @@ use crate::process::acquire_simulator_lock_in_dir;
 use crate::process::{SimulatorLockGuard, acquire_simulator_lock, validate_udid};
 use crate::runner::{IosRunnerConfig, IosRunnerSession};
 use crate::simctl::{
-    Simctl, SimctlEnv, clear_state_targets_sync, map_privacy_action, map_privacy_service,
+    ClearStateTargets, Simctl, SimctlEnv, clear_state_targets_sync, map_privacy_action,
+    map_privacy_service, plan_restore_copies, run_restore_copies, snapshot_state_targets,
     validate_launch_inputs, validate_open_link_url,
 };
 
@@ -805,7 +806,17 @@ impl IosDriver {
             .prepare_clear_state_targets(&self.udid, bundle_id, cancel)
             .await
             .map_err(|err| map_ios_err("clear_state", err))?;
+        self.wipe_targets_with_lease(targets, lease, cancel).await
+    }
 
+    /// Wipes already-resolved `targets` on a blocking worker bound to `lease` (see
+    /// [`Self::run_clear_state_with_lease`]).
+    async fn wipe_targets_with_lease(
+        &self,
+        targets: ClearStateTargets,
+        lease: &SimulatorOwnershipLease<'_>,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<(), DriverError> {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let flag_for_worker = Arc::clone(&cancel_flag);
         // Keep the temporary OS simulator lock alive inside the blocking worker thread until the
@@ -1573,6 +1584,79 @@ impl PlatformDriver for IosDriver {
             // future is dropped early by an outer timeout.
             self.run_clear_state_with_lease(app_id, &lease, cancel)
                 .await
+        })
+    }
+
+    fn checkpoint_scope<'a>(
+        &'a self,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, Option<String>> {
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(DriverError::Cancelled);
+            }
+            let runtime = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(DriverError::Cancelled),
+                res = self.runtime_version() => {
+                    res.map_err(|err| map_ios_err("checkpoint_scope", err))?
+                }
+            };
+            Ok(Some(format!("ios:{}:{runtime}", self.udid)))
+        })
+    }
+
+    fn snapshot_app_state<'a>(
+        &'a self,
+        app_id: &'a str,
+        dest: &'a Path,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(DriverError::Cancelled);
+            }
+            let _lease = self
+                .acquire_simulator_ownership("snapshot_app_state", cancel)
+                .await?;
+            let targets = self
+                .simctl
+                .prepare_clear_state_targets(&self.udid, app_id, cancel)
+                .await
+                .map_err(|err| map_ios_err("snapshot_app_state", err))?;
+            snapshot_state_targets(&targets, dest, cancel)
+                .await
+                .map_err(|err| map_ios_err("snapshot_app_state", err))
+        })
+    }
+
+    fn restore_app_state<'a>(
+        &'a self,
+        app_id: &'a str,
+        src: &'a Path,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(DriverError::Cancelled);
+            }
+            let lease = self
+                .acquire_simulator_ownership("restore_app_state", cancel)
+                .await?;
+            // Re-resolve containers now (paths change on reinstall) and validate the snapshot
+            // before wiping anything, so an incompatible snapshot leaves app state untouched.
+            let targets = self
+                .simctl
+                .prepare_clear_state_targets(&self.udid, app_id, cancel)
+                .await
+                .map_err(|err| map_ios_err("restore_app_state", err))?;
+            let copies = plan_restore_copies(&targets, src)
+                .map_err(|err| map_ios_err("restore_app_state", err))?;
+            self.wipe_targets_with_lease(targets, &lease, cancel)
+                .await?;
+            run_restore_copies(&copies, cancel)
+                .await
+                .map_err(|err| map_ios_err("restore_app_state", err))
         })
     }
 

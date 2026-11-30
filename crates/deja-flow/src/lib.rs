@@ -4,6 +4,7 @@
 
 pub mod backoff;
 pub mod capabilities;
+pub mod checkpoint;
 pub mod classifier;
 pub mod driver;
 pub mod executor;
@@ -25,6 +26,7 @@ pub use backoff::{
 pub use capabilities::{
     DriverCapabilities, DriverCapability, ObservationSource, UnsupportedCapability, VisibleContext,
 };
+pub use checkpoint::{CheckpointReport, CheckpointSettings, CheckpointStatus};
 pub use classifier::{
     ClassificationInput, FailedStepContext, FailureClassifier, StepFailureKind,
     count_assertions_in_closure, count_assertions_in_flow_yaml,

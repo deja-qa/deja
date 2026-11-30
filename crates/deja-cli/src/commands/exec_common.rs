@@ -591,6 +591,55 @@ pub fn build_consumer_flows(config: &LoadedConfig) -> Result<Option<ConsumerFlow
         .map_err(|err| err.to_string())
 }
 
+/// Checkpoint settings for a run of `config` on the build with `build_fingerprint`, or `None`
+/// when checkpoints were not requested or `DEJA_HOME` cannot be resolved (replay cold).
+///
+/// Checkpoints live in `$DEJA_HOME/checkpoints`. The salt ties every key to this engine
+/// version, platform, app, and build, so any of those changing replays cold.
+#[must_use]
+pub fn checkpoint_settings_for(
+    config: &LoadedConfig,
+    deps: &CliDeps,
+    requested: bool,
+    build_fingerprint: &str,
+) -> Option<deja_flow::CheckpointSettings> {
+    if !(requested || config.checkpoints_requested) {
+        return None;
+    }
+    let home_override = deps
+        .env
+        .get("DEJA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(Path::new);
+    let home = deja_driver_ios::resolve_deja_home(home_override).ok()?;
+    Some(deja_flow::CheckpointSettings::new(
+        home.join("checkpoints"),
+        format!(
+            "{}\n{}\n{}\n{}",
+            env!("CARGO_PKG_VERSION"),
+            config.platform,
+            config.app_id,
+            build_fingerprint
+        ),
+    ))
+}
+
+/// One-line human summary of how a run used checkpoints, for stderr.
+#[must_use]
+pub fn checkpoint_note(report: &deja_flow::CheckpointReport) -> String {
+    let status = match report.status {
+        deja_flow::CheckpointStatus::Hit => "restored (prefix skipped)",
+        deja_flow::CheckpointStatus::Created => "created",
+        deja_flow::CheckpointStatus::Replayed => "not used (prefix replayed)",
+        deja_flow::CheckpointStatus::Ineligible => "not applicable",
+        deja_flow::CheckpointStatus::Unsupported => "unsupported",
+    };
+    match report.reason.as_deref() {
+        Some(reason) => format!("Checkpoint {status}: {reason}"),
+        None => format!("Checkpoint {status}"),
+    }
+}
+
 /// Build a [`DriverContext`] from validated [`LoadedConfig`] and [`CliDeps`].
 pub fn build_driver_context(
     config: &LoadedConfig,
@@ -662,6 +711,8 @@ pub struct ExecutedAttempt {
     pub timing: RunTimingBreakdown,
     pub errors: Vec<String>,
     pub artifacts: Vec<RunArtifact>,
+    /// How the attempt used app-state checkpoints (`None` when disabled).
+    pub checkpoint: Option<deja_flow::CheckpointReport>,
 }
 
 /// Execute a single flow closure on an already-attached `driver` exclusively from the
@@ -711,6 +762,7 @@ pub async fn execute_single_attempt_with_screenshot_dir(
     exec_cfg.screenshot_dir_override = screenshot_dir_override.map(Path::to_path_buf);
     exec_cfg.redactor = redaction.redactor.clone();
     exec_cfg.provider_redactor = redaction.provider.clone();
+    exec_cfg.checkpoints = config.checkpoints.clone();
 
     let main_source = closure
         .files
@@ -789,6 +841,7 @@ pub async fn execute_single_attempt_with_screenshot_dir(
         timing: outcome.timing,
         errors,
         artifacts,
+        checkpoint: outcome.checkpoint.clone(),
     }
 }
 

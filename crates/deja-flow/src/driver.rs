@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
@@ -776,6 +776,47 @@ pub trait PlatformDriver: Send + Sync {
     /// releasing a client lease when [`Self::needs_idle_reuse_prep`] returns `true`.
     fn prepare_idle_reuse<'a>(&'a self, _cancel: &'a CancellationToken) -> DriverFuture<'a, ()> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// Stable identity of the device/runtime this driver targets for app-state checkpoints
+    /// (for example `ios:<udid>:<runtime>`), or `None` when the driver cannot snapshot and
+    /// restore app state. `None` disables checkpoints for the run (fail closed to replay).
+    fn checkpoint_scope<'a>(
+        &'a self,
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Stops `app_id` and copies its persistent app state into the absolute, not-yet-existing
+    /// directory `dest`. Only called when [`Self::checkpoint_scope`] returned `Some`.
+    fn snapshot_app_state<'a>(
+        &'a self,
+        _app_id: &'a str,
+        _dest: &'a Path,
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        Box::pin(async {
+            Err(DriverError::InvalidArgument(
+                "app-state checkpoints are not supported by this driver".to_string(),
+            ))
+        })
+    }
+
+    /// Stops `app_id`, wipes its persistent app state exactly like `clearState`, and copies the
+    /// state previously captured by [`Self::snapshot_app_state`] from the absolute directory
+    /// `src` back in place. The app is left stopped.
+    fn restore_app_state<'a>(
+        &'a self,
+        _app_id: &'a str,
+        _src: &'a Path,
+        _cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        Box::pin(async {
+            Err(DriverError::InvalidArgument(
+                "app-state checkpoints are not supported by this driver".to_string(),
+            ))
+        })
     }
 
     fn ensure_session<'a>(&'a self, cancel: &'a CancellationToken) -> DriverFuture<'a, ()>;
