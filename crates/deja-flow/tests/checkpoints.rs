@@ -209,6 +209,9 @@ impl PlatformDriver for AppModel {
             });
         }
         self.with(|m| {
+            if opts.clear_keychain {
+                m.keychain_session = false;
+            }
             if opts.clear_state {
                 m.logged_in = false;
                 m.restored = false;
@@ -420,10 +423,10 @@ impl PlatformDriver for AppModel {
     }
 }
 
-const ROOT_LAUNCH_THEN_RUN: &str = "appId: app.test\n---\n- launchApp:\n    clearState: true\n- runFlow: login.yaml\n- assertVisible: Home\n";
+const ROOT_LAUNCH_THEN_RUN: &str = "appId: app.test\n---\n- launchApp:\n    clearState: true\n    clearKeychain: true\n- runFlow: login.yaml\n- assertVisible: Home\n";
 const LOGIN_PLAIN: &str = "appId: app.test\n---\n- inputText: login\n- assertVisible: Home\n";
 const ROOT_RUN_ONLY: &str = "appId: app.test\n---\n- runFlow: login.yaml\n- assertVisible: Home\n";
-const LOGIN_WITH_LAUNCH: &str = "appId: app.test\n---\n- launchApp:\n    clearState: true\n- inputText: login\n- assertVisible: Home\n";
+const LOGIN_WITH_LAUNCH: &str = "appId: app.test\n---\n- launchApp:\n    clearState: true\n    clearKeychain: true\n- inputText: login\n- assertVisible: Home\n";
 
 struct Fixture {
     ws: TempDir,
@@ -575,7 +578,7 @@ async fn verification_mismatch_on_restore_falls_back_and_passes() {
 
 #[tokio::test]
 async fn failure_after_restore_is_rerun_cold_and_invalidates() {
-    let root = "appId: app.test\n---\n- launchApp:\n    clearState: true\n- runFlow: login.yaml\n- inputText: break\n- assertVisible: Home\n";
+    let root = "appId: app.test\n---\n- launchApp:\n    clearState: true\n    clearKeychain: true\n- runFlow: login.yaml\n- inputText: break\n- assertVisible: Home\n";
     let fx = Fixture::new(root, LOGIN_PLAIN);
     let driver = AppModel::new();
     assert_eq!(
@@ -612,7 +615,7 @@ async fn failure_after_restore_is_rerun_cold_and_invalidates() {
 
 #[tokio::test]
 async fn a_genuine_failure_still_fails_after_the_cold_rerun() {
-    let root = "appId: app.test\n---\n- launchApp:\n    clearState: true\n- runFlow: login.yaml\n- assertVisible: Nowhere\n";
+    let root = "appId: app.test\n---\n- launchApp:\n    clearState: true\n    clearKeychain: true\n- runFlow: login.yaml\n- assertVisible: Nowhere\n";
     let fx = Fixture::new(root, LOGIN_PLAIN);
     let driver = AppModel::new();
     let outcome = fx.run(&driver, true).await;
@@ -719,7 +722,7 @@ async fn a_genuinely_failing_flow_keeps_the_shared_checkpoint() {
     // A sibling flow with the same prefix fails for its own reasons, also when replayed cold.
     fs::write(
         fx.ws.0.join("root.yaml"),
-        "appId: app.test\n---\n- launchApp:\n    clearState: true\n- runFlow: login.yaml\n- assertVisible: Nowhere\n",
+        "appId: app.test\n---\n- launchApp:\n    clearState: true\n    clearKeychain: true\n- runFlow: login.yaml\n- assertVisible: Nowhere\n",
     )
     .expect("failing sibling");
     let failing = fx.run(&driver, true).await;
@@ -873,5 +876,22 @@ async fn an_app_with_its_session_in_the_keychain_is_never_checkpointed() {
             m.snapshots, 1,
             "remembered as not checkpointable after one attempt"
         );
+    });
+}
+
+#[tokio::test]
+async fn a_clean_launch_without_clear_keychain_is_ineligible_and_never_touches_the_keychain() {
+    let root = "appId: app.test\n---\n- launchApp:\n    clearState: true\n- runFlow: login.yaml\n- assertVisible: Home\n";
+    let fx = Fixture::new(root, LOGIN_PLAIN);
+    let driver = AppModel::new();
+    let outcome = fx.run(&driver, true).await;
+    assert!(outcome.passed, "{:?}", outcome.failed_step);
+    assert_eq!(status(&outcome), CheckpointStatus::Ineligible);
+    driver.with(|m| {
+        assert_eq!(
+            m.keychain_clears, 0,
+            "checkpoints must not reset a keychain the flow keeps"
+        );
+        assert_eq!(m.snapshots, 0);
     });
 }

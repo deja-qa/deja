@@ -3,8 +3,8 @@
 //! A root flow qualifies when it starts from a clean launch and then runs one subflow file
 //! (the *prefix*), in either shape:
 //!
-//! - `launchApp: {clearState: true}` followed by `runFlow: <file>`, or
-//! - `runFlow: <file>` whose own first step is `launchApp: {clearState: true}`.
+//! - `launchApp: {clearState: true, clearKeychain: true}` followed by `runFlow: <file>`, or
+//! - `runFlow: <file>` whose own first step is that clean launch.
 //!
 //! The first qualifying run replays the prefix, stops the app, snapshots its persistent state,
 //! relaunches it with the same `launchApp` options (without `clearState`), and keeps the
@@ -176,9 +176,11 @@ fn plain_file_run_flow(step: &FlowStep) -> Option<(&RunFlowStep, &str)> {
 
 fn clean_launch(step: &FlowStep) -> Option<&LaunchAppStep> {
     match step {
-        // A keychain-clearing launch is excluded: snapshots do not include the keychain, so a
-        // relaunch would clear the credentials the prefix stored.
-        FlowStep::LaunchApp(launch) if launch.clear_state && !launch.clear_keychain => Some(launch),
+        // The clean launch must also clear the keychain. Snapshots do not include the
+        // simulator-wide keychain, so every relaunch on saved state clears it first; requiring
+        // `clearKeychain` means checkpoints only ever do a reset the flow itself performs, and a
+        // session left by another run can never stand in for the saved one.
+        FlowStep::LaunchApp(launch) if launch.clear_state && launch.clear_keychain => Some(launch),
         _ => None,
     }
 }
@@ -236,7 +238,9 @@ pub(crate) fn relaunch_steps(
     subflow: Option<&ParsedFlow>,
 ) -> Vec<FlowStep> {
     let mut launch = shape.launch.clone();
+    // The executor clears the keychain itself right before this relaunch.
     launch.clear_state = false;
+    launch.clear_keychain = false;
     if !shape.launch_in_subflow {
         return vec![FlowStep::LaunchApp(launch)];
     }
@@ -266,8 +270,9 @@ pub(crate) fn relaunch_steps(
 pub(crate) struct PrefixAudit {
     /// `launchApp` steps; a hit only reproduces the single clean launch's options.
     pub launches: usize,
-    /// Snapshots exclude the keychain.
-    pub clears_keychain: bool,
+    /// Keychain clears, including the clean launch's own; any other one is a reset a hit would
+    /// skip.
+    pub keychain_clears: usize,
     /// A hit would skip the screenshots and their artifacts.
     pub screenshots: bool,
     /// `addMedia` changes the simulator-wide media library, which snapshots do not include.
@@ -278,10 +283,10 @@ impl PrefixAudit {
     pub fn add_steps(&mut self, steps: &[FlowStep]) {
         for step in steps {
             match step {
-                FlowStep::ClearKeychain => self.clears_keychain = true,
+                FlowStep::ClearKeychain => self.keychain_clears += 1,
                 FlowStep::LaunchApp(launch) => {
                     self.launches += 1;
-                    self.clears_keychain |= launch.clear_keychain;
+                    self.keychain_clears += usize::from(launch.clear_keychain);
                 }
                 FlowStep::TakeScreenshot(_) => self.screenshots = true,
                 FlowStep::AddMedia(_) => self.adds_media = true,
@@ -308,8 +313,8 @@ impl PrefixAudit {
 
     /// Why the prefix cannot be checkpointed, if it cannot.
     pub fn ineligible_reason(&self) -> Option<&'static str> {
-        if self.clears_keychain {
-            Some("the prefix clears the keychain, which checkpoints do not save")
+        if self.keychain_clears > 1 {
+            Some("the prefix clears the keychain again after its clean launch")
         } else if self.launches > 1 {
             Some("the prefix launches the app more than once")
         } else if self.screenshots {
@@ -386,10 +391,11 @@ fn hex(bytes: &[u8]) -> String {
 /// Stable signature of what a screen shows, used to verify that a relaunch on saved state lands
 /// where the prefix ended.
 ///
-/// Covers labelled elements and all their ancestors, in tree order, with everything the selector
+/// Covers every element with selector-visible text (identifier, label, title, value, or
+/// placeholder) and all its ancestors, in tree order, with everything the selector
 /// engine can read: type, identifier, label, title, value, placeholder, on-screen, focused,
 /// enabled, checked, selected and hittable state, rounded frames, and the direct parent.
-/// Subtrees without any labelled element are ignored, since a dismissed keyboard can leave
+/// Subtrees without any such text are ignored, since a dismissed keyboard can leave
 /// empty windows behind; anything else that differs replays cold.
 pub(crate) fn screen_signature(hierarchy: &UiHierarchy) -> String {
     use std::collections::{HashMap, HashSet};
@@ -401,7 +407,15 @@ pub(crate) fn screen_signature(hierarchy: &UiHierarchy) -> String {
     // no labelled node at all, such as windows a dismissed keyboard leaves behind, are dropped.
     let mut kept: HashSet<usize> = HashSet::new();
     for node in &hierarchy.nodes {
-        if node.identifier.is_empty() && node.label.is_empty() {
+        let has_text = !node.identifier.is_empty()
+            || !node.label.is_empty()
+            || !node.title.is_empty()
+            || node.value.as_deref().is_some_and(|v| !v.is_empty())
+            || node
+                .placeholder_value
+                .as_deref()
+                .is_some_and(|v| !v.is_empty());
+        if !has_text {
             continue;
         }
         let mut cursor = Some(node.index);
@@ -766,7 +780,7 @@ mod tests {
     #[test]
     fn root_clean_launch_then_run_flow_matches() {
         let root = parse(
-            "appId: a.b\n---\n- launchApp:\n    clearState: true\n- runFlow: login.yaml\n- tapOn: Go\n",
+            "appId: a.b\n---\n- launchApp:\n    clearState: true\n    clearKeychain: true\n- runFlow: login.yaml\n- tapOn: Go\n",
         );
         let shape = match_prefix(&root, None).expect("match");
         assert_eq!(shape.prefix_len, 2);
@@ -785,7 +799,7 @@ mod tests {
             "appId: a.b\n---\n- runFlow:\n    file: login.yaml\n    env:\n      USER: me\n- tapOn: Go\n",
         );
         let sub = parse(
-            "appId: c.d\nenv:\n  PASS: x\n---\n- launchApp:\n    clearState: true\n    arguments:\n      flag: on\n- tapOn: Sign in\n",
+            "appId: c.d\nenv:\n  PASS: x\n---\n- launchApp:\n    clearState: true\n    clearKeychain: true\n    arguments:\n      flag: on\n- tapOn: Sign in\n",
         );
         let shape = match_prefix(&root, Some(&sub)).expect("match");
         assert_eq!(shape.prefix_len, 1);
@@ -818,10 +832,10 @@ mod tests {
         for yaml in [
             "appId: a\n---\n- launchApp\n- runFlow: login.yaml\n",
             "appId: a\n---\n- launchApp:\n    clearState: true\n- tapOn: X\n",
-            "appId: a\n---\n- launchApp:\n    clearState: true\n    clearKeychain: true\n- runFlow: l.yaml\n",
-            "appId: a\n---\n- launchApp:\n    clearState: true\n- runFlow:\n    file: l.yaml\n    optional: true\n",
-            "appId: a\n---\n- launchApp:\n    clearState: true\n- runFlow:\n    file: l.yaml\n    when:\n      visible: X\n",
-            "appId: a\nonFlowStart:\n  - tapOn: X\n---\n- launchApp:\n    clearState: true\n- runFlow: l.yaml\n",
+            "appId: a\n---\n- launchApp:\n    clearState: true\n- runFlow: l.yaml\n",
+            "appId: a\n---\n- launchApp:\n    clearState: true\n    clearKeychain: true\n- runFlow:\n    file: l.yaml\n    optional: true\n",
+            "appId: a\n---\n- launchApp:\n    clearState: true\n    clearKeychain: true\n- runFlow:\n    file: l.yaml\n    when:\n      visible: X\n",
+            "appId: a\nonFlowStart:\n  - tapOn: X\n---\n- launchApp:\n    clearState: true\n    clearKeychain: true\n- runFlow: l.yaml\n",
         ] {
             assert!(
                 match_prefix(&parse(yaml), None).is_err(),
@@ -840,7 +854,9 @@ mod tests {
             a.add_flow(&parse(yaml));
             a
         };
-        let clean = audit("appId: a\n---\n- launchApp:\n    clearState: true\n- tapOn: X\n");
+        let clean = audit(
+            "appId: a\n---\n- launchApp:\n    clearState: true\n    clearKeychain: true\n- tapOn: X\n",
+        );
         assert_eq!(clean.ineligible_reason(), None);
         for yaml in [
             "appId: a\n---\n- clearKeychain\n",
@@ -849,7 +865,7 @@ mod tests {
             "appId: a\n---\n- repeat:\n    times: 2\n    commands:\n      - clearKeychain\n",
             "appId: a\nonFlowComplete:\n  - clearKeychain\n---\n- tapOn: X\n",
         ] {
-            assert!(audit(yaml).clears_keychain, "should detect: {yaml}");
+            assert!(audit(yaml).keychain_clears >= 1, "should detect: {yaml}");
         }
         let relaunching = audit(
             "appId: a\n---\n- launchApp:\n    clearState: true\n- runFlow:\n    commands:\n      - launchApp:\n          arguments:\n            mode: b\n",
@@ -1002,6 +1018,17 @@ mod tests {
         let mut reparented = base.clone();
         reparented[3].parent_index = Some(2);
         assert_ne!(sig(reparented), reference);
+
+        // An unlabelled field is still compared through its placeholder.
+        let mut field = node("TextField", "", "");
+        field.index = 7;
+        field.parent_index = Some(1);
+        field.placeholder_value = Some("Email".to_string());
+        let mut with_field = base.clone();
+        with_field.push(field.clone());
+        let with_placeholder = sig(with_field.clone());
+        with_field[4].placeholder_value = None;
+        assert_ne!(sig(with_field), with_placeholder);
 
         // Inserting an unlabelled wrapper between a labelled node and its parent changes the
         // direct-child structure, so it changes the signature.

@@ -390,17 +390,18 @@ mode that will produce the evidence.
 
 `deja run --checkpoints` (or `DEJA_CHECKPOINTS=1`) lets flows that share an expensive start, such as
 signing in, skip replaying it. It is off by default. A flow qualifies when it starts from a clean launch
-and then runs one subflow file, in either shape:
+that clears both app state and the keychain, and then runs one subflow file, in either shape:
 
 ```yaml
 - launchApp:
     clearState: true
+    clearKeychain: true
 - runFlow: login.yaml      # the shared prefix
 - tapOn: Checkout          # the rest of the flow
 ```
 
 ```yaml
-- runFlow: login.yaml      # login.yaml starts with launchApp clearState: true
+- runFlow: login.yaml      # login.yaml starts with that clean launch
 - tapOn: Checkout
 ```
 
@@ -418,9 +419,10 @@ Checkpoints change speed, never outcomes:
 - A screen mismatch after restoring, or any failure in a run that used a checkpoint, discards the
   checkpoint and replays the whole flow cold; that replay decides the result.
 - Snapshots never include the keychain. Every relaunch on saved state (when creating and when
-  restoring) first clears the simulator's keychain, which is simulator-wide, so a session left by
-  another run can never stand in for the saved one. An app that keeps its session in the keychain
-  therefore lands on a different screen and is never checkpointed.
+  restoring) first clears the simulator's keychain, exactly as the flow's own clean launch does, so a
+  session left by another run can never stand in for the saved one. That is why the clean launch
+  must set `clearKeychain: true`: checkpoints never reset a keychain the flow keeps. An app that
+  keeps its session in the keychain lands on a different screen and is never checkpointed.
 - A prefix whose relaunch lands on a different screen is remembered as not checkpointable and always
   replays cold.
 - `--verify` and `deja remember` always replay cold.
@@ -431,12 +433,13 @@ Checkpoints change speed, never outcomes:
 - A failure after restoring reruns the whole flow cold. Flows whose later steps make server-side
   writes that cannot be repeated should not use `--checkpoints` yet.
 - Checkpoints are stored owner-only (`0700`), since they hold real app data such as sessions.
-- Verification compares everything selectors can read on labelled elements (types, identifiers,
-  labels, values, states, rounded frames, and nesting), ignoring only empty containers, and waits
+- Verification compares everything selectors can read on elements with any selector-visible text
+  (types, identifiers, labels, titles, values, placeholders, states, rounded frames, and nesting),
+  ignoring only subtrees with no such text, and waits
   up to 10 s for splash or loading screens to pass. Truncated or unreadable screens replay cold.
 
-A prefix is never checkpointed when it clears the keychain, launches the app more than once, takes
-screenshots, or adds media, since a hit could not reproduce those.
+A prefix is never checkpointed when it clears the keychain again after its clean launch, launches the
+app more than once, takes screenshots, or adds media, since a hit could not reproduce those.
 
 Not covered yet: Android and Web, `deja mcp`, flows with `onFlowStart`, and a `runFlow` with `when`
 or `optional`. Human output prints one `Checkpoint ...` line on stderr. Reports and `deja-summary`
