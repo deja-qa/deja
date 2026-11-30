@@ -186,16 +186,26 @@ pub fn acquire_simulator_lock_in_dir(locks_dir: &Path, udid: &str) -> Result<Sim
     }
 
     let lock_path = locks_dir.join(format!("{canonical}.lock"));
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(|source| IosDriverError::Io {
-            context: format!("open simulator lock {}", lock_path.display()),
-            source,
-        })?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true).truncate(false);
+    // Never follow a symlink: the holder record is written into this file, so a linked `.lock`
+    // could otherwise overwrite an unrelated file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(&lock_path).map_err(|source| IosDriverError::Io {
+        context: format!("open simulator lock {}", lock_path.display()),
+        source,
+    })?;
+    let is_regular = file.metadata().is_ok_and(|m| m.file_type().is_file());
+    if !is_regular {
+        return Err(IosDriverError::InvalidPath(format!(
+            "simulator lock is not a regular file: {}",
+            lock_path.display()
+        )));
+    }
 
     match file.try_lock() {
         Ok(()) => {
@@ -939,6 +949,16 @@ mod tests {
         let holder =
             super::read_simulator_lock_holder_in_dir(&dir, TARGET_UDID).expect("holder record");
         assert_eq!(holder.pid, std::process::id());
+
+        // A symlinked `.lock` is refused and its target is never written.
+        #[cfg(unix)]
+        {
+            let target = dir.join("victim.txt");
+            std::fs::write(&target, b"keep").unwrap();
+            std::os::unix::fs::symlink(&target, dir.join(format!("{OTHER_UDID}.lock"))).unwrap();
+            assert!(acquire_simulator_lock_in_dir(&dir, OTHER_UDID).is_err());
+            assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        }
 
         // An unparseable record (for example from an older Deja) reads as unknown.
         drop(guard);
