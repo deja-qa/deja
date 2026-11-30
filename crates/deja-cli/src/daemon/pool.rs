@@ -278,6 +278,18 @@ struct PoolLifecycle {
     shutting_down: bool,
 }
 
+/// Result of [`DriverPool::release_idle_device`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ReleaseIdleOutcome {
+    /// An idle pooled driver for the device was shut down.
+    Released,
+    /// No pooled driver for the device.
+    NotPooled,
+    /// The device is leased (or a lease is starting); nothing was changed.
+    Busy,
+}
+
 /// Shared pool of warm [`PlatformDriver`] instances managed by the daemon.
 pub struct DriverPool {
     factory: Arc<dyn DriverFactory>,
@@ -694,6 +706,51 @@ impl DriverPool {
             released_clean: false,
             dirty: AtomicBool::new(false),
         })
+    }
+
+    /// Shut down the pooled driver for `(platform, device)` if no client is leasing it, so a
+    /// process outside this daemon (for example a `--no-daemon` run) can take the device (DEJA-89).
+    ///
+    /// Never waits on or disturbs an active lease: if the slot is leased (or a lease is being
+    /// created), returns [`ReleaseIdleOutcome::Busy`].
+    pub async fn release_idle_device(&self, platform: &str, device: &str) -> ReleaseIdleOutcome {
+        let normalized = match platform {
+            "ios" => device.trim().to_ascii_uppercase(),
+            _ => device.trim().to_string(),
+        };
+        let slots: Vec<Arc<DeviceSlot>> = {
+            let map = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+            map.iter()
+                .filter(|(k, _)| k.platform == platform && k.device == normalized)
+                .map(|(_, v)| Arc::clone(v))
+                .collect()
+        };
+        let mut released = false;
+        for slot in slots {
+            let Ok(mut guard) = Arc::clone(&slot.state).try_lock_owned() else {
+                return ReleaseIdleOutcome::Busy;
+            };
+            if let Some(entry) = guard.entry.take() {
+                {
+                    let mut snap = slot.meta.lock().unwrap_or_else(|p| p.into_inner());
+                    snap.driver = None;
+                    snap.leased = false;
+                    snap.lease_id = None;
+                    snap.last_activity = Instant::now();
+                }
+                // Hold the slot gate until the driver (and its simulator lock) is fully down, so
+                // no lease can recreate it on this device in between.
+                shutdown_driver_bounded(&entry.driver, DRIVER_SHUTDOWN_TIMEOUT).await;
+                released = true;
+            }
+            drop(guard);
+        }
+        self.touch_activity();
+        if released {
+            ReleaseIdleOutcome::Released
+        } else {
+            ReleaseIdleOutcome::NotPooled
+        }
     }
 
     /// Snapshot live pool status without ever blocking on active device leases.

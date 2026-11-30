@@ -40,6 +40,8 @@ const AUTO_START_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// mid-startup (see [`ensure_background_daemon_started_with_exe`]).
 const MAX_AUTO_START_RESPAWNS: u32 = 2;
 const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(12);
+/// Budget for `ReleaseIdleDevice`, which waits for one pooled driver's bounded shutdown.
+const RELEASE_IDLE_DEVICE_TIMEOUT: Duration = Duration::from_secs(20);
 const CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Result returned when starting or connecting to a background daemon.
@@ -309,6 +311,36 @@ impl DaemonClient {
             }),
             other => Err(DriverError::Transport {
                 operation: "daemon_status".to_string(),
+                detail: format!("unexpected daemon response: {other:?}"),
+                transient: false,
+            }),
+        }
+    }
+
+    /// Ask the daemon to shut down its idle pooled driver for `(platform, device)` (DEJA-89).
+    pub async fn release_idle_device(
+        &self,
+        platform: &str,
+        device: &str,
+        cancel: &CancellationToken,
+    ) -> Result<crate::daemon::pool::ReleaseIdleOutcome, DriverError> {
+        let msg = ClientMessage::ReleaseIdleDevice {
+            platform: platform.to_string(),
+            device: device.to_string(),
+        };
+        // Releasing waits for the driver's bounded shutdown, so allow more than a status call.
+        match self
+            .send_control(msg, cancel, Some(RELEASE_IDLE_DEVICE_TIMEOUT))
+            .await?
+        {
+            ServerMessage::IdleDeviceReleased { outcome } => Ok(outcome),
+            ServerMessage::ProtocolError { message } => Err(DriverError::Transport {
+                operation: "daemon_release_idle_device".to_string(),
+                detail: message,
+                transient: false,
+            }),
+            other => Err(DriverError::Transport {
+                operation: "daemon_release_idle_device".to_string(),
                 detail: format!("unexpected daemon response: {other:?}"),
                 transient: false,
             }),

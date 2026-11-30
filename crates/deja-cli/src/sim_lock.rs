@@ -1,0 +1,298 @@
+//! iOS simulator lock preflight (DEJA-89).
+//!
+//! A warm iOS driver pooled in `deja daemon` keeps its simulator's lock while idle. Before a new
+//! iOS driver is created, this module checks the lock: when an idle daemon holds it, the daemon is
+//! asked to release that device; otherwise the caller gets an error naming the holder and what to
+//! do, instead of a bare "simulator busy" once the run is already under way.
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use deja_driver_ios::{
+    IosDriverError, SimulatorLockHolder, acquire_simulator_lock_in_dir,
+    read_simulator_lock_holder_in_dir,
+};
+
+use crate::daemon::daemon_dir_from_lock_owner;
+use crate::daemon::pool::ReleaseIdleOutcome;
+use crate::driver_factory::DriverFactoryError;
+
+/// How long to wait for the simulator lock to become free after a daemon released the device.
+const LOCK_FREE_WAIT: Duration = Duration::from_secs(5);
+const LOCK_FREE_POLL: Duration = Duration::from_millis(50);
+
+/// Outcome of asking a daemon to release a device, or why it could not be asked.
+pub type ReleaseResult = Result<ReleaseIdleOutcome, String>;
+
+/// Checks `<locks_dir>/<udid>.lock` and, when an idle daemon holds it, asks that daemon to release
+/// the device through `release` (given the daemon directory), then waits for the lock.
+///
+/// Returns `Ok(())` when the simulator is free (or the check itself cannot run, in which case the
+/// driver reports any real problem later). Returns `Err` with an actionable message when another
+/// process keeps the simulator.
+pub async fn preflight_simulator_lock_with<F, Fut>(
+    locks_dir: &Path,
+    udid: &str,
+    release: F,
+) -> Result<(), DriverFactoryError>
+where
+    F: FnOnce(PathBuf) -> Fut,
+    Fut: Future<Output = ReleaseResult>,
+{
+    if lock_is_free(locks_dir, udid) {
+        return Ok(());
+    }
+    let holder = read_simulator_lock_holder_in_dir(locks_dir, udid);
+    let daemon_dir = holder
+        .as_ref()
+        .filter(|h| h.pid != std::process::id())
+        .and_then(|h| h.owner.as_deref())
+        .and_then(daemon_dir_from_lock_owner);
+
+    let Some(daemon_dir) = daemon_dir else {
+        return Err(busy_error(udid, holder.as_ref(), None));
+    };
+
+    match release(daemon_dir.clone()).await {
+        Ok(ReleaseIdleOutcome::Released | ReleaseIdleOutcome::NotPooled) => {
+            if wait_for_lock_free(locks_dir, udid).await {
+                Ok(())
+            } else {
+                Err(busy_error(
+                    udid,
+                    holder.as_ref(),
+                    Some(DaemonState::DidNotRelease(&daemon_dir)),
+                ))
+            }
+        }
+        Ok(ReleaseIdleOutcome::Busy) => Err(busy_error(
+            udid,
+            holder.as_ref(),
+            Some(DaemonState::Leased(&daemon_dir)),
+        )),
+        Err(_) => Err(busy_error(
+            udid,
+            holder.as_ref(),
+            Some(DaemonState::Unreachable(&daemon_dir)),
+        )),
+    }
+}
+
+/// [`preflight_simulator_lock_with`] in the default simulator locks directory, releasing through
+/// the holder daemon's socket.
+#[cfg(unix)]
+pub async fn preflight_simulator_lock(
+    udid: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<(), DriverFactoryError> {
+    let Ok(locks_dir) = deja_driver_ios::resolve_simulator_locks_dir() else {
+        return Ok(());
+    };
+    preflight_simulator_lock_with(&locks_dir, udid, |daemon_dir| async move {
+        let paths = crate::daemon::paths::DaemonPaths::from_dir(daemon_dir)
+            .map_err(|err| err.to_string())?;
+        let client = crate::daemon::client::DaemonClient::connect(&paths)
+            .await
+            .map_err(|err| err.to_string())?;
+        client
+            .release_idle_device("ios", udid, cancel)
+            .await
+            .map_err(|err| err.to_string())
+    })
+    .await
+}
+
+/// Non-Unix builds have no daemon; only the holder message applies.
+#[cfg(not(unix))]
+pub async fn preflight_simulator_lock(
+    udid: &str,
+    _cancel: &tokio_util::sync::CancellationToken,
+) -> Result<(), DriverFactoryError> {
+    let Ok(locks_dir) = deja_driver_ios::resolve_simulator_locks_dir() else {
+        return Ok(());
+    };
+    preflight_simulator_lock_with(&locks_dir, udid, |_| async {
+        Err("no daemon support on this platform".to_string())
+    })
+    .await
+}
+
+fn lock_is_free(locks_dir: &Path, udid: &str) -> bool {
+    match acquire_simulator_lock_in_dir(locks_dir, udid) {
+        Ok(guard) => {
+            drop(guard);
+            true
+        }
+        Err(IosDriverError::SimulatorBusy { .. }) => false,
+        // Invalid UDIDs or unreadable lock dirs are reported by the driver itself.
+        Err(_) => true,
+    }
+}
+
+async fn wait_for_lock_free(locks_dir: &Path, udid: &str) -> bool {
+    let deadline = tokio::time::Instant::now() + LOCK_FREE_WAIT;
+    loop {
+        if lock_is_free(locks_dir, udid) {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(LOCK_FREE_POLL).await;
+    }
+}
+
+enum DaemonState<'a> {
+    Leased(&'a Path),
+    DidNotRelease(&'a Path),
+    Unreachable(&'a Path),
+}
+
+fn busy_error(
+    udid: &str,
+    holder: Option<&SimulatorLockHolder>,
+    daemon: Option<DaemonState<'_>>,
+) -> DriverFactoryError {
+    let pid = holder.map_or_else(|| "unknown".to_string(), |h| h.pid.to_string());
+    let msg = match daemon {
+        Some(DaemonState::Leased(dir)) => format!(
+            "iOS simulator {udid} is in use by a run in the Déjà daemon (pid {pid}, DEJA_DAEMON_DIR={}); wait for that run to finish, or stop the daemon with `DEJA_DAEMON_DIR={} deja daemon stop`",
+            dir.display(),
+            dir.display()
+        ),
+        Some(DaemonState::DidNotRelease(dir) | DaemonState::Unreachable(dir)) => format!(
+            "iOS simulator {udid} is held by a Déjà daemon (pid {pid}, DEJA_DAEMON_DIR={}) that did not release it; run `DEJA_DAEMON_DIR={} deja daemon stop`",
+            dir.display(),
+            dir.display()
+        ),
+        None if holder.is_some() => format!(
+            "iOS simulator {udid} is in use by another Déjà process (pid {pid}); wait for it to finish or use a different simulator"
+        ),
+        None => format!(
+            "iOS simulator {udid} is locked by another Déjà session; if a Déjà daemon is running, `deja daemon stop` releases it"
+        ),
+    };
+    DriverFactoryError::Runtime(msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const UDID: &str = "BA555783-AC7E-46E3-B749-34F9499B2C2B";
+
+    fn temp_locks_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("deja-simlock-{tag}-{}-{nanos}", std::process::id()))
+    }
+
+    /// Holds the lock in this process but records a foreign holder, as another process would.
+    fn hold_as(dir: &Path, pid: u32, owner: Option<&str>) -> deja_driver_ios::SimulatorLockGuard {
+        let guard = acquire_simulator_lock_in_dir(dir, UDID).unwrap();
+        let record = SimulatorLockHolder {
+            pid,
+            owner: owner.map(str::to_string),
+        };
+        std::fs::write(guard.lock_path(), serde_json::to_vec(&record).unwrap()).unwrap();
+        guard
+    }
+
+    fn message(err: DriverFactoryError) -> String {
+        match err {
+            DriverFactoryError::Runtime(msg) => msg,
+            other => panic!("expected Runtime, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn free_simulator_passes_without_asking_any_daemon() {
+        let dir = temp_locks_dir("free");
+        preflight_simulator_lock_with(&dir, UDID, |_| async {
+            panic!("must not contact a daemon when the lock is free")
+        })
+        .await
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn idle_daemon_holder_is_asked_to_release_and_the_run_proceeds() {
+        let dir = temp_locks_dir("idle");
+        let guard = Mutex::new(Some(hold_as(&dir, 1, Some("deja-daemon:/tmp/dj-daemon"))));
+        let asked = Mutex::new(None);
+        preflight_simulator_lock_with(&dir, UDID, |daemon_dir| {
+            *asked.lock().unwrap() = Some(daemon_dir);
+            // The daemon shuts its idle driver down, which frees the simulator lock.
+            guard.lock().unwrap().take();
+            async { Ok(ReleaseIdleOutcome::Released) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            asked.lock().unwrap().as_deref(),
+            Some(Path::new("/tmp/dj-daemon"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn leased_daemon_holder_yields_wait_or_stop_guidance() {
+        let dir = temp_locks_dir("leased");
+        let _guard = hold_as(&dir, 4242, Some("deja-daemon:/tmp/dj-daemon"));
+        let err =
+            preflight_simulator_lock_with(&dir, UDID, |_| async { Ok(ReleaseIdleOutcome::Busy) })
+                .await
+                .unwrap_err();
+        let msg = message(err);
+        assert!(
+            msg.contains("in use by a run in the Déjà daemon (pid 4242"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("DEJA_DAEMON_DIR=/tmp/dj-daemon deja daemon stop"),
+            "{msg}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unreachable_daemon_holder_yields_stop_guidance() {
+        let dir = temp_locks_dir("unreach");
+        let _guard = hold_as(&dir, 4242, Some("deja-daemon:/tmp/dj-daemon"));
+        let err = preflight_simulator_lock_with(&dir, UDID, |_| async {
+            Err("connection refused".to_string())
+        })
+        .await
+        .unwrap_err();
+        assert!(message(err).contains("that did not release it"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn non_daemon_and_unknown_holders_are_named_without_contacting_a_daemon() {
+        let dir = temp_locks_dir("cli");
+        let guard = hold_as(&dir, 777, None);
+        let err = preflight_simulator_lock_with(&dir, UDID, |_| async {
+            panic!("a non-daemon holder must not be asked to release")
+        })
+        .await
+        .unwrap_err();
+        assert!(message(err).contains("another Déjà process (pid 777)"));
+
+        std::fs::write(guard.lock_path(), b"not a record").unwrap();
+        let err = preflight_simulator_lock_with(&dir, UDID, |_| async {
+            panic!("an unknown holder must not be asked to release")
+        })
+        .await
+        .unwrap_err();
+        assert!(message(err).contains("`deja daemon stop` releases it"));
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -27,6 +27,7 @@ use deja_cli::daemon::paths::{
     DaemonMetadata, DaemonPaths, acquire_daemon_lock, connect_verified, current_uid,
     probe_daemon_lock_held, read_daemon_metadata, write_daemon_metadata,
 };
+use deja_cli::daemon::pool::ReleaseIdleOutcome;
 use deja_cli::daemon::server::DaemonServer;
 use deja_cli::driver_factory::{
     DoctorCheck, DoctorProbeRequest, DoctorProbes, DriverContext, DriverFactory,
@@ -2483,4 +2484,72 @@ fn regression_r3_f1_daemon_stop_never_deletes_preexisting_tmp_contents() {
         .map(|e| e.file_name())
         .collect();
     assert_eq!(leftovers, vec![std::ffi::OsString::from("preexisting.txt")]);
+}
+
+#[tokio::test]
+async fn deja89_release_idle_device_frees_only_unleased_slots() {
+    // A `--no-daemon` run that finds the simulator held by an idle pooled driver asks the daemon
+    // to release it; a device that is mid-lease must never be torn down.
+    let dir = ShortDaemonDir::new("d89-rel");
+    let paths = DaemonPaths::from_dir(dir.path().to_path_buf()).unwrap();
+    let factory = DaemonMockFactory::new(Arc::new(|_, _| DaemonMockDriver::new("ios")));
+    let server = DaemonServer::bind(
+        paths.clone(),
+        Arc::clone(&factory) as Arc<dyn DriverFactory>,
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    let srv_cancel = CancellationToken::new();
+    let srv_handle = tokio::spawn(server.run(srv_cancel.clone()));
+    let df = DaemonDriverFactory::with_daemon_dir(
+        Arc::clone(&factory) as Arc<dyn DriverFactory>,
+        dir.path().to_path_buf(),
+        false,
+    );
+    let cancel = CancellationToken::new();
+    let device = "cccccccc-1111-2222-3333-444444444444";
+    let ctx = sample_ctx("ios", device, "dev.deja.app");
+    let control = DaemonClient::connect(&paths).await.unwrap();
+
+    // Nothing pooled yet.
+    assert_eq!(
+        control
+            .release_idle_device("ios", device, &cancel)
+            .await
+            .unwrap(),
+        ReleaseIdleOutcome::NotPooled
+    );
+
+    // Leased: refused without touching the driver.
+    let driver = df.create(&ctx, &cancel).await.unwrap();
+    driver.ensure_session(&cancel).await.unwrap();
+    assert_eq!(
+        control
+            .release_idle_device("ios", &device.to_ascii_uppercase(), &cancel)
+            .await
+            .unwrap(),
+        ReleaseIdleOutcome::Busy
+    );
+    assert_eq!(factory.total_shutdowns(), 0);
+
+    // Idle after a clean lease release: shut down, and the next lease cold-creates a new driver.
+    driver.shutdown().await.unwrap();
+    assert_eq!(
+        control
+            .release_idle_device("ios", device, &cancel)
+            .await
+            .unwrap(),
+        ReleaseIdleOutcome::Released
+    );
+    assert_eq!(factory.total_shutdowns(), 1);
+    let status = control.status(&cancel).await.unwrap();
+    assert_eq!(status.pooled_sessions, 0);
+
+    let again = df.create(&ctx, &cancel).await.unwrap();
+    again.ensure_session(&cancel).await.unwrap();
+    assert_eq!(factory.create_count.load(Ordering::SeqCst), 2);
+    again.shutdown().await.unwrap();
+
+    srv_cancel.cancel();
+    srv_handle.await.unwrap();
 }
