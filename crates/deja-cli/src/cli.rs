@@ -119,6 +119,11 @@ pub struct RunArgs {
     #[arg(long)]
     pub summary: bool,
 
+    /// Opt in to verified app-state checkpoints (iOS): restore a saved post-login state instead
+    /// of replaying a shared clean-launch `runFlow` prefix (also `DEJA_CHECKPOINTS=1`).
+    #[arg(long)]
+    pub checkpoints: bool,
+
     /// Hidden trap so `deja run --flow ...` emits a clear exit-2 usage message.
     #[arg(long, hide = true, value_name = "FILE")]
     pub flow: Option<PathBuf>,

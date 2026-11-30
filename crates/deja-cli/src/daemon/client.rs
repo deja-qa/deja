@@ -2,7 +2,7 @@
 //! [`DaemonDriverFactory`], and background daemon auto-starter.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -380,7 +380,7 @@ impl DaemonClient {
         &self,
         ctx: &DriverContext,
         cancel: &CancellationToken,
-    ) -> Result<(u64, String, DriverCapabilities, String, bool), DriverFactoryError> {
+    ) -> Result<(u64, String, DriverCapabilities, String, bool, bool), DriverFactoryError> {
         let wire_ctx = WireDriverContext::from_driver_context(ctx);
         let session_key = compute_session_key(&wire_ctx.clone().into_driver_context());
         let reply = self
@@ -405,12 +405,14 @@ impl DaemonClient {
                 capabilities,
                 session_key,
                 warm_hit,
+                checkpoints,
             } => Ok((
                 lease_id,
                 platform,
                 DriverCapabilities::with(capabilities),
                 session_key,
                 warm_hit,
+                checkpoints,
             )),
             ServerMessage::FactoryError(wire_err) => Err(wire_err.into()),
             ServerMessage::ProtocolError { message } => Err(DriverFactoryError::Runtime(message)),
@@ -559,6 +561,8 @@ pub struct DaemonDriver {
     lease_id: u64,
     session_key: String,
     warm_hit: bool,
+    /// Whether the daemon advertised the checkpoint ops in `LeaseAcquired`.
+    checkpoints: bool,
     released: AtomicBool,
 }
 
@@ -579,8 +583,16 @@ impl DaemonDriver {
             lease_id,
             session_key,
             warm_hit,
+            checkpoints: false,
             released: AtomicBool::new(false),
         }
+    }
+
+    /// Marks that the daemon advertised the checkpoint driver ops.
+    #[must_use]
+    pub fn with_checkpoints(mut self, supported: bool) -> Self {
+        self.checkpoints = supported;
+        self
     }
 
     #[must_use]
@@ -596,6 +608,18 @@ impl DaemonDriver {
     #[must_use]
     pub const fn warm_hit(&self) -> bool {
         self.warm_hit
+    }
+
+    fn absolute_path_arg(op: &str, path: &Path) -> Result<String, DriverError> {
+        if !path.is_absolute() {
+            return Err(DriverError::InvalidArgument(format!(
+                "{op} requires an absolute path, got {}",
+                path.display()
+            )));
+        }
+        path.to_str()
+            .map(str::to_string)
+            .ok_or_else(|| DriverError::InvalidArgument(format!("{op} path is not valid UTF-8")))
     }
 
     fn expect_unit(op: &str, val: WireDriverValue) -> Result<(), DriverError> {
@@ -943,6 +967,68 @@ impl PlatformDriver for DaemonDriver {
                     transient: false,
                 }),
             }
+        })
+    }
+
+    fn checkpoint_scope<'a>(
+        &'a self,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, Option<String>> {
+        Box::pin(async move {
+            // An older daemon would close the connection on an op it cannot decode.
+            if !self.checkpoints {
+                return Ok(None);
+            }
+            match self
+                .client
+                .call_rpc(DriverOp::CheckpointScope, cancel)
+                .await?
+            {
+                WireDriverValue::CheckpointScope(scope) => Ok(scope),
+                other => Err(DriverError::Transport {
+                    operation: "checkpoint_scope".to_string(),
+                    detail: format!(
+                        "unexpected daemon RPC payload for checkpoint_scope: {other:?}"
+                    ),
+                    transient: false,
+                }),
+            }
+        })
+    }
+
+    fn snapshot_app_state<'a>(
+        &'a self,
+        app_id: &'a str,
+        dest: &'a Path,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        let app_id = app_id.to_string();
+        let path = Self::absolute_path_arg("snapshot_app_state", dest);
+        Box::pin(async move {
+            let path = path?;
+            let val = self
+                .client
+                .call_rpc(DriverOp::SnapshotAppState { app_id, path }, cancel)
+                .await?;
+            Self::expect_unit("snapshot_app_state", val)
+        })
+    }
+
+    fn restore_app_state<'a>(
+        &'a self,
+        app_id: &'a str,
+        src: &'a Path,
+        cancel: &'a CancellationToken,
+    ) -> DriverFuture<'a, ()> {
+        let app_id = app_id.to_string();
+        let path = Self::absolute_path_arg("restore_app_state", src);
+        Box::pin(async move {
+            let path = path?;
+            let val = self
+                .client
+                .call_rpc(DriverOp::RestoreAppState { app_id, path }, cancel)
+                .await?;
+            Self::expect_unit("restore_app_state", val)
         })
     }
 
@@ -1410,15 +1496,18 @@ impl DriverFactory for DaemonDriverFactory {
             for attempt in 0..2 {
                 let client = self.connect_client(&paths, &effective_ctx, cancel).await?;
                 match client.acquire_lease(&effective_ctx, cancel).await {
-                    Ok((lease_id, platform, capabilities, session_key, warm_hit)) => {
-                        return Ok(Box::new(DaemonDriver::new(
-                            client,
-                            &platform,
-                            capabilities,
-                            lease_id,
-                            session_key,
-                            warm_hit,
-                        )) as Box<dyn PlatformDriver>);
+                    Ok((lease_id, platform, capabilities, session_key, warm_hit, checkpoints)) => {
+                        return Ok(Box::new(
+                            DaemonDriver::new(
+                                client,
+                                &platform,
+                                capabilities,
+                                lease_id,
+                                session_key,
+                                warm_hit,
+                            )
+                            .with_checkpoints(checkpoints),
+                        ) as Box<dyn PlatformDriver>);
                     }
                     Err(DriverFactoryError::Runtime(msg))
                         if attempt == 0

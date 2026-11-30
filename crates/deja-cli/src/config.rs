@@ -134,6 +134,10 @@ pub struct LoadedConfig {
     pub mcp: Option<McpConfig>,
     /// Non-fatal deprecation warnings to emit to stderr.
     pub warnings: Vec<String>,
+    /// `true` when `DEJA_CHECKPOINTS` opts in to verified app-state checkpoints.
+    pub checkpoints_requested: bool,
+    /// Resolved checkpoint settings, set by `deja run` once the build fingerprint is known.
+    pub checkpoints: Option<deja_flow::CheckpointSettings>,
 }
 
 /// Configuration loading/validation error (always maps to CLI exit `2`).
@@ -750,6 +754,18 @@ pub fn load_config(opts: &LoadConfigOptions<'_>) -> Result<LoadedConfig, ConfigE
         semantic,
         mcp,
         warnings,
+        checkpoints_requested: is_truthy_env(opts.env, "DEJA_CHECKPOINTS"),
+        checkpoints: None,
+    })
+}
+
+/// Returns `true` when `key` is set to `1`, `true`, or `yes` (case-insensitive).
+fn is_truthy_env(env: &BTreeMap<String, String>, key: &str) -> bool {
+    env.get(key).is_some_and(|raw| {
+        let trimmed = raw.trim();
+        trimmed == "1"
+            || trimmed.eq_ignore_ascii_case("true")
+            || trimmed.eq_ignore_ascii_case("yes")
     })
 }
 

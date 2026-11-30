@@ -625,6 +625,18 @@ pub enum DriverOp {
         app_id: String,
     },
     ClearKeychain,
+    /// Resolve the checkpoint scope. Returns [`WireDriverValue::CheckpointScope`].
+    CheckpointScope,
+    /// `path` is an absolute directory chosen by the caller (the daemon never resolves `DEJA_HOME`).
+    SnapshotAppState {
+        app_id: String,
+        path: String,
+    },
+    /// `path` is an absolute directory chosen by the caller (the daemon never resolves `DEJA_HOME`).
+    RestoreAppState {
+        app_id: String,
+        path: String,
+    },
     OpenLink {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         app_id: Option<String>,
@@ -698,6 +710,7 @@ pub enum WireDriverValue {
     Hierarchy(UiHierarchy),
     ScreenshotHex(String),
     CrashSignal(Option<DriverCrashSignal>),
+    CheckpointScope(Option<String>),
     ActOutcome(ActOutcome),
     WaitSelectorOutcome(Box<WireWaitSelectorOutcome>),
 }
@@ -805,6 +818,10 @@ pub enum ServerMessage {
         capabilities: Vec<DriverCapability>,
         session_key: String,
         warm_hit: bool,
+        /// `true` when this daemon understands the checkpoint driver ops. Older daemons omit
+        /// it, so clients never send them an op they cannot decode.
+        #[serde(default)]
+        checkpoints: bool,
     },
     FactoryError(WireFactoryError),
     RpcResult {
@@ -824,6 +841,36 @@ pub enum ServerMessage {
 mod tests {
     use super::*;
     use deja_core::CrashSignalSource;
+
+    #[test]
+    fn checkpoint_ops_serde_round_trip_with_existing_wire_naming() {
+        let scope = serde_json::to_value(DriverOp::CheckpointScope).unwrap();
+        assert_eq!(scope, serde_json::json!({"op": "checkpointScope"}));
+        let snap = DriverOp::SnapshotAppState {
+            app_id: "dev.deja.app".to_string(),
+            path: "/abs/ckpt".to_string(),
+        };
+        let v = serde_json::to_value(&snap).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"op": "snapshotAppState", "app_id": "dev.deja.app", "path": "/abs/ckpt"})
+        );
+        assert_eq!(serde_json::from_value::<DriverOp>(v).unwrap(), snap);
+        let restore = DriverOp::RestoreAppState {
+            app_id: "dev.deja.app".to_string(),
+            path: "/abs/ckpt".to_string(),
+        };
+        let v = serde_json::to_value(&restore).unwrap();
+        assert_eq!(v["op"], "restoreAppState");
+        assert_eq!(serde_json::from_value::<DriverOp>(v).unwrap(), restore);
+        for val in [
+            WireDriverValue::CheckpointScope(Some("ios:UDID:rt".to_string())),
+            WireDriverValue::CheckpointScope(None),
+        ] {
+            let v = serde_json::to_value(&val).unwrap();
+            assert_eq!(serde_json::from_value::<WireDriverValue>(v).unwrap(), val);
+        }
+    }
 
     #[test]
     fn relative_deja_home_resolves_against_caller_cwd_not_daemon_cwd() {
@@ -875,6 +922,15 @@ mod tests {
             env.get("PATH").map(String::as_str),
             Some("/wt/caller-b/bin:/usr/bin:/wt/caller-b/node_modules/.bin")
         );
+    }
+
+    #[test]
+    fn lease_acquired_from_an_older_daemon_reports_no_checkpoint_support() {
+        let old = r#"{"type":"leaseAcquired","lease_id":7,"platform":"ios","capabilities":[],"session_key":"k","warm_hit":true}"#;
+        match serde_json::from_str::<ServerMessage>(old).expect("decode older daemon reply") {
+            ServerMessage::LeaseAcquired { checkpoints, .. } => assert!(!checkpoints),
+            other => panic!("unexpected message: {other:?}"),
+        }
     }
 
     #[test]

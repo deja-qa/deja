@@ -23,10 +23,11 @@ use crate::CliDeps;
 use crate::cli::RunArgs;
 use crate::commands::exec_common::{
     ExecutedAttempt, allocate_report_rel_path, build_base_report, build_consumer_flows,
-    build_driver_context, check_closure_forbidden_values, emit_early_exec_error,
-    execute_single_attempt, failure_run_outcome, finalize_run_report, make_walk_identity,
-    parse_goal_tokens, to_execution_result, validate_closure_app_id_confinement,
-    validate_early_output_path, validate_explicit_output_path, validate_non_overlapping_outputs,
+    build_driver_context, check_closure_forbidden_values, checkpoint_note, checkpoint_settings_for,
+    emit_early_exec_error, execute_single_attempt, failure_run_outcome, finalize_run_report,
+    make_walk_identity, parse_goal_tokens, to_execution_result,
+    validate_closure_app_id_confinement, validate_early_output_path, validate_explicit_output_path,
+    validate_non_overlapping_outputs,
 };
 use crate::commands::manifest::has_unsafe_control_or_bidi_char;
 use crate::config::{CommandCapability, LoadConfigOptions, LoadedConfig, load_config};
@@ -545,6 +546,11 @@ pub async fn run(
         };
     let build_fingerprint_ms = fp_t0.elapsed().as_millis() as u64;
     let identity = make_walk_identity(&config, &goal, fp_res.digest);
+    // Verification replays always run cold so a checkpoint never stands in for a fresh pass.
+    let mut config = config;
+    config.checkpoints =
+        checkpoint_settings_for(&config, deps, args.checkpoints, &identity.build_fingerprint)
+            .filter(|_| !args.verify);
 
     // Resolve runtime (e.g. "ios-27.2") via driver factory.
     let mut driver_ctx = build_driver_context(
@@ -834,6 +840,9 @@ pub async fn run(
         &deps.cancel,
     )
     .await;
+    if !json_mode && let Some(report) = first_attempt.checkpoint.as_ref() {
+        deps.output.writeln_stderr(&checkpoint_note(report));
+    }
     let first_passed = first_attempt.passed;
     attempts_raw.push(first_attempt);
 

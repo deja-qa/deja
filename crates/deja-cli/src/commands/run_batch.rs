@@ -33,7 +33,8 @@ use crate::cli::RunArgs;
 use crate::commands::exec_common::{
     ExecutedAttempt, GoalTargetFilter, allocate_batch_id, allocate_batch_report_rel_path_for_id,
     allocate_report_rel_path, build_base_report, build_consumer_flows, build_driver_context,
-    check_closure_forbidden_values, collect_config_manifest_protected_paths, emit_early_exec_error,
+    check_closure_forbidden_values, checkpoint_settings_for,
+    collect_config_manifest_protected_paths, emit_early_exec_error,
     execute_single_attempt_with_screenshot_dir, failure_run_outcome, make_walk_identity,
     parse_goals_file_for_target, to_execution_result, validate_closure_app_id_confinement,
     validate_explicit_output_path_with_precomputed_manifest, validate_no_implicit_report_collision,
@@ -768,6 +769,18 @@ async fn run_batch_inner(
         }
     };
     let build_fingerprint_ms = fp_t0.elapsed().as_millis() as u64;
+
+    // Verification replays always run cold so a checkpoint never stands in for a fresh pass.
+    let config = match checkpoint_settings_for(&config, deps, args.checkpoints, &build_fingerprint)
+        .filter(|_| !args.verify)
+    {
+        Some(settings) => {
+            let mut with_checkpoints = (*config).clone();
+            with_checkpoints.checkpoints = Some(settings);
+            Arc::new(with_checkpoints)
+        }
+        None => config,
+    };
 
     // Pool all integrity-verified historical `duration_ms` samples across EVERY shard store inside
     // a cancellable `spawn_blocking` task so LPT uses the exact pooled median while remaining
@@ -3030,6 +3043,7 @@ mod tests {
             all: true,
             devices: Vec::new(),
             verify: true,
+            checkpoints: false,
             flow: None,
             device: None,
             store: None,
